@@ -1,0 +1,41 @@
+# Bauen
+target/
+__pycache__/
+node_modules/
+
+# Laufzeitdaten: Datenbank, Schlüssel, lokale Konfigurationen mit Geheimnissen
+*.db
+*.db-*
+recording.key
+config.toml
+agent.toml
+# Die mitgelieferten Konfigurationen der Debian-Pakete gehören ins Repo
+!packaging/proxy/config.toml
+!packaging/agent/agent.toml
+
+# Testumgebung; proxy.toml entsteht aus proxy.base.toml, ldap.local.toml nennt ein echtes Verzeichnis
+tests/multispark/run/
+tests/multispark/proxy.toml
+tests/multispark/ldap.local.toml
+
+# TLA+
+tla/tla2tools.jar
+tla/states/
+tla/*_TTrace_*
+
+# Unterlagen einer bestimmten Installation, nur lokal
+private/
+
+# Durchsichten mit KI-Werkzeugen, nur lokal
+*-findings*.md
+*-findinds*.md
+
+# Editoren und Betriebssysteme
+.DS_Store
+.idea/
+.vscode/
+*.swp
+
+# Claude Code: Worktrees und lokale Einstellungen
+.claude/worktrees/
+.claude/settings.local.json

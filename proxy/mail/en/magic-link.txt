@@ -1,0 +1,20 @@
+# Sign-in with a magic link
+# Lines starting with # are comments. The first line after them is the subject ("Subject: ..."),
+# followed by an empty line and the text. Placeholders in double curly braces are replaced;
+# {{url}} (address of the web interface) is always available.
+# Placeholders: {{username}}, {{link}}, {{minutes}} (validity in minutes)
+Subject: Your sign-in link for the Omega AI Proxy
+
+Hello {{username}},
+
+use this link to sign in to the Omega AI Proxy:
+
+{{link}}
+
+The link is valid for {{minutes}} minutes and only once.
+
+If you did not request a link, you can ignore this email.
+
+-- 
+Omega AI Proxy
+{{url}}

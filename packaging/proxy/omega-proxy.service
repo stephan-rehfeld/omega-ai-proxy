@@ -1,0 +1,30 @@
+[Unit]
+Description=Omega AI Proxy
+Documentation=file:///usr/share/doc/omega-proxy/README.md
+Wants=network-online.target
+After=network-online.target omega-agent.service ollama.service
+
+[Service]
+User=omega
+Group=omega
+ExecStart=/usr/bin/omega-proxy -c /etc/omega/config.toml serve
+WorkingDirectory=/var/lib/omega
+StateDirectory=omega
+StateDirectoryMode=0750
+UMask=0077
+Restart=on-failure
+RestartSec=5
+
+NoNewPrivileges=true
+ProtectSystem=strict
+ProtectHome=true
+PrivateTmp=true
+PrivateDevices=true
+ProtectKernelTunables=true
+ProtectKernelModules=true
+ProtectControlGroups=true
+RestrictSUIDSGID=true
+LockPersonality=true
+
+[Install]
+WantedBy=multi-user.target

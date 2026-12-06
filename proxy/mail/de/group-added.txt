@@ -1,0 +1,16 @@
+# Hinweis, wenn jemand mit Konto in eine Gruppe aufgenommen wurde
+# Zeilen mit # am Anfang sind Kommentare. Die erste Zeile danach ist der Betreff („Betreff: …“),
+# nach einer Leerzeile folgt der Text. Platzhalter in doppelten geschweiften Klammern werden ersetzt;
+# immer verfügbar ist {{url}} (Adresse der Oberfläche).
+# Platzhalter: {{username}}, {{group}}, {{by}} (wer aufgenommen hat)
+Betreff: Du bist jetzt in der Gruppe {{group}}
+
+Hallo {{username}},
+
+{{by}} hat dich beim Omega AI Proxy in die Gruppe „{{group}}“ aufgenommen. Kontingente der Gruppe kannst du für deine API-Keys nutzen:
+
+{{url}}
+
+-- 
+Omega AI Proxy
+{{url}}

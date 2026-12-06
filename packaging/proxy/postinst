@@ -1,0 +1,22 @@
+#!/bin/sh
+set -e
+
+if [ "$1" = configure ]; then
+    if ! getent passwd omega >/dev/null; then
+        useradd --system --user-group --home-dir /var/lib/omega --no-create-home \
+            --shell /usr/sbin/nologin --comment "Omega AI Proxy" omega
+    fi
+    install -d -o omega -g omega -m 0750 /var/lib/omega
+    # Die Konfiguration enthält den Token des Agenten und ggf. das Passwort des LDAP-Dienstkontos
+    chown root:omega /etc/omega/config.toml
+    chmod 0640 /etc/omega/config.toml
+
+    if [ -d /run/systemd/system ]; then
+        systemctl daemon-reload
+        if [ -z "$2" ]; then
+            echo "omega-proxy: set up with: sudo omega-proxy init"
+        else
+            systemctl try-restart omega-proxy.service || true
+        fi
+    fi
+fi

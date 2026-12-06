@@ -1,0 +1,50 @@
+# Konfiguration des Omega Agent (aus dem Debian-Paket), deutsche Fassung. Zum Verwenden nach
+# /etc/omega/agent.toml kopieren.
+#
+# Der Token steht in /etc/omega/agent.env (OMEGA_AGENT_TOKEN, bei der Installation erzeugt) und
+# gehört in die Konfiguration des Proxys (agent.token des Rechners).
+
+# Nur lokal, solange Proxy und Agent auf demselben Rechner laufen; für weitere Rechner
+# "0.0.0.0:9100" und den Port auf den Proxy beschränken.
+listen = "127.0.0.1:9100"
+# Ausgaben der vLLM-Instanzen, eine Datei je Instanz
+log_dir = "/var/log/omega-agent"
+
+# Der Agent schreibt sein Log in der Sprache des Systems (LC_ALL, LC_MESSAGES, LANG); "de" oder
+# "en" hier geht vor.
+# language = "de"
+
+# Woher der Speicher kommt, den der Agent dem Proxy meldet. Ohne Angabe "auto": nvidia-smi, dann
+# AMD-Grafikkarten mit eigenem Speicher (ab 4 GB, über den amdgpu-Treiber), auf einem Mac dessen
+# Unified Memory, sonst /proc/meminfo. Welche Quelle gilt, steht beim Start im Log.
+#   "nvidia"  – nvidia-smi, alle GPUs zusammen
+#   "amd"     – amdgpu (sysfs), alle Karten zusammen, auch APUs mit kleinem eigenen Bereich
+#   "macos"   – Unified Memory: was die GPU belegen darf (iogpu.wired_limit_mb, sonst zwei
+#               Drittel bzw. ab 36 GB drei Viertel des Speichers) und was davon noch frei ist
+#   "meminfo" – Systemspeicher, etwa bei Unified Memory (DGX Spark, AMD-APUs wie Strix Halo)
+# Ist eine Quelle eingestellt, gilt nur sie; geht sie nicht, meldet der Agent einen Fehler.
+# Mit gpus zählen nur diese Karten (Nummern wie bei nvidia-smi bzw. Reihenfolge der AMD-Karten),
+# etwa wenn eine Karte für den Desktop oder anderes reserviert ist; ohne Angabe alle. Fehlt eine
+# der Karten, meldet der Agent einen Fehler. Die Karten zeigt der Proxy einzeln an.
+# [memory]
+# source = "auto"
+# gpus = [0, 1]
+
+# Jede Instanz bedient genau ein Modell. Clients sprechen sie über den Proxy mit
+# "model": "<name>" an. {name} und {port} werden im Befehl ersetzt. Der Dienst läuft als
+# omega-agent in der Gruppe docker.
+
+# [[vllm]]
+# name = "nemotron-fp4"
+# port = 8110
+# # Speicher, den die Instanz belegt (Anteil laut --gpu-memory-utilization)
+# memory_mb = 40000
+# startup_timeout_secs = 900
+# Der Agent setzt VLLM_NO_USAGE_STATS, DO_NOT_TRACK und HF_HUB_DISABLE_TELEMETRY, damit vLLM
+# keine Nutzungsdaten verschickt; in den Container reicht Docker sie nur mit -e weiter:
+# command = ["docker", "run", "--rm", "--name", "vllm-{name}", "--gpus", "all",
+#            "-e", "VLLM_NO_USAGE_STATS", "-e", "DO_NOT_TRACK", "-e", "HF_HUB_DISABLE_TELEMETRY",
+#            "-p", "127.0.0.1:{port}:8000", "-v", "/srv/models/hf:/root/.cache/huggingface",
+#            "nvcr.io/nvidia/vllm:<version>", "vllm", "serve", "...",
+#            "--served-model-name", "{name}", "--gpu-memory-utilization", "0.3"]
+# stop_command = ["docker", "stop", "vllm-{name}"]

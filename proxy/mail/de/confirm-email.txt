@@ -1,0 +1,20 @@
+# Bestätigung der E-Mail-Adresse bei der lokalen Registrierung (auth.verify_email)
+# Zeilen mit # am Anfang sind Kommentare. Die erste Zeile danach ist der Betreff („Betreff: …“),
+# nach einer Leerzeile folgt der Text. Platzhalter in doppelten geschweiften Klammern werden ersetzt;
+# immer verfügbar ist {{url}} (Adresse der Oberfläche).
+# Platzhalter: {{username}}, {{link}}, {{hours}} (Gültigkeit in Stunden)
+Betreff: Bitte bestätige deine Registrierung beim Omega AI Proxy
+
+Hallo {{username}},
+
+mit diesem Link bestätigst du deine E-Mail-Adresse und schließt die Registrierung beim Omega AI Proxy ab; dazu brauchst du das Passwort, das du bei der Registrierung gewählt hast:
+
+{{link}}
+
+Der Link gilt {{hours}} Stunden und nur einmal. Danach musst du dich neu registrieren.
+
+Wenn du dich nicht registriert hast, kannst du diese Mail ignorieren; ohne Bestätigung entsteht kein Konto.
+
+-- 
+Omega AI Proxy
+{{url}}

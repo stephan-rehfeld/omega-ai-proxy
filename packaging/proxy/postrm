@@ -1,0 +1,10 @@
+#!/bin/sh
+set -e
+
+if [ -d /run/systemd/system ]; then
+    systemctl daemon-reload || true
+fi
+# Datenbank und Schlüssel bleiben auch beim Purge erhalten; sie lassen sich nicht wiederherstellen.
+if [ "$1" = purge ] && [ -d /var/lib/omega ]; then
+    echo "omega-proxy: /var/lib/omega (database, recording.key) is kept; delete it by hand if needed"
+fi

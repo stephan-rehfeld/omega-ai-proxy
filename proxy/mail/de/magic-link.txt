@@ -1,0 +1,20 @@
+# Anmeldung per Magic Link
+# Zeilen mit # am Anfang sind Kommentare. Die erste Zeile danach ist der Betreff („Betreff: …“),
+# nach einer Leerzeile folgt der Text. Platzhalter in doppelten geschweiften Klammern werden ersetzt;
+# immer verfügbar ist {{url}} (Adresse der Oberfläche).
+# Platzhalter: {{username}}, {{link}}, {{minutes}} (Gültigkeit in Minuten)
+Betreff: Dein Anmeldelink für den Omega AI Proxy
+
+Hallo {{username}},
+
+mit diesem Link meldest du dich beim Omega AI Proxy an:
+
+{{link}}
+
+Der Link gilt {{minutes}} Minuten und nur einmal.
+
+Wenn du keinen Link angefordert hast, kannst du diese Mail ignorieren.
+
+-- 
+Omega AI Proxy
+{{url}}

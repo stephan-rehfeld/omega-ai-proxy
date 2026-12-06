@@ -1,0 +1,64 @@
+[package]
+name = "omega-proxy"
+description = "Omega AI Proxy für Ollama, llama.cpp und vLLM"
+edition.workspace = true
+version.workspace = true
+license.workspace = true
+
+[dependencies]
+anyhow.workspace = true
+argon2.workspace = true
+axum.workspace = true
+bytes.workspace = true
+chacha20poly1305.workspace = true
+chrono.workspace = true
+clap.workspace = true
+futures-util.workspace = true
+hex.workspace = true
+libc = "0.2"
+ldap3.workspace = true
+lettre.workspace = true
+qrcode.workspace = true
+totp-rs.workspace = true
+webauthn-rs.workspace = true
+rand.workspace = true
+reqwest.workspace = true
+rusqlite.workspace = true
+serde.workspace = true
+serde_json.workspace = true
+sha2.workspace = true
+tokio.workspace = true
+toml.workspace = true
+tracing.workspace = true
+tracing-subscriber.workspace = true
+
+# Debian-Paket, gebaut mit packaging/build-deb.sh auf der Spark
+[package.metadata.deb]
+maintainer = "Stephan Rehfeld <stephan.rehfeld@th-nuernberg.de>"
+copyright = "Stephan Rehfeld"
+extended-description = "Proxy für Ollama, llama.cpp und vLLM mit Keys, Kontingenten, Zeitplan und Speicherverwaltung über mehrere Rechner."
+section = "net"
+priority = "optional"
+depends = "$auto, passwd"
+recommends = "omega-agent"
+maintainer-scripts = "../packaging/proxy"
+conf-files = ["/etc/omega/config.toml"]
+assets = [
+    ["target/release/omega-proxy", "usr/bin/", "755"],
+    ["../packaging/proxy/config.toml", "etc/omega/config.toml", "640"],
+    ["../packaging/proxy/omega-proxy.service", "lib/systemd/system/", "644"],
+    ["../README.md", "usr/share/doc/omega-proxy/README.md", "644"],
+    ["../docs/handbuch.md", "usr/share/doc/omega-proxy/handbuch.md", "644"],
+    ["../docs/handbook.md", "usr/share/doc/omega-proxy/handbook.md", "644"],
+    ["../packaging/proxy/config.de.toml", "usr/share/doc/omega-proxy/config.de.toml", "644"],
+    ["../config.example.toml", "usr/share/doc/omega-proxy/config.example.toml", "644"],
+    ["../config.example.de.toml", "usr/share/doc/omega-proxy/config.example.de.toml", "644"],
+    ["../examples/*", "usr/share/doc/omega-proxy/examples/", "644"],
+    ["../examples/de/*", "usr/share/doc/omega-proxy/examples/de/", "644"],
+    ["../LICENSE", "usr/share/doc/omega-proxy/LICENSE", "644"],
+    ["../target/licenses/omega-proxy.txt", "usr/share/doc/omega-proxy/THIRD-PARTY-LICENSES", "644"],
+    ["ui/fonts/OFL.txt", "usr/share/doc/omega-proxy/OFL.txt", "644"],
+]
+
+[dev-dependencies]
+tokio = { workspace = true, features = ["test-util"] }

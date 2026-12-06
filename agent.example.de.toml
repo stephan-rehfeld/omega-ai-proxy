@@ -1,0 +1,83 @@
+# Beispielkonfiguration des Agenten für einen Rechner mit GTX 1650 (4 GB), deutsche Fassung von
+# agent.example.toml
+
+# Nur der Proxy auf demselben Rechner spricht den Agenten an. Läuft der Proxy auf einem anderen
+# Rechner (weitere GPU-Rechner), "0.0.0.0:9100" und die Firewall auf die Adresse des Proxys beschränken.
+listen = "127.0.0.1:9100"
+# Gemeinsames Geheimnis mit dem Proxy, z. B. aus `openssl rand -hex 32`; besser über
+# OMEGA_AGENT_TOKEN setzen. Mit dem Platzhalter startet der Agent nicht.
+token = "ERSETZEN"
+# Ausgaben der vLLM-Instanzen, eine Datei je Instanz
+log_dir = "/var/log/omega-agent"
+
+# Der Agent schreibt sein Log in der Sprache des Systems (LC_ALL, LC_MESSAGES, LANG); "de" oder
+# "en" hier geht vor.
+# language = "de"
+
+# Woher der Speicher kommt, den der Agent dem Proxy meldet. Ohne Angabe "auto": nvidia-smi, dann
+# AMD-Grafikkarten mit eigenem Speicher (ab 4 GB, über den amdgpu-Treiber), auf einem Mac dessen
+# Unified Memory, sonst /proc/meminfo. Welche Quelle gilt, steht beim Start im Log.
+#   "nvidia"  – nvidia-smi, alle GPUs zusammen
+#   "amd"     – amdgpu (sysfs), alle Karten zusammen, auch APUs mit kleinem eigenen Bereich
+#   "macos"   – Unified Memory: was die GPU belegen darf (iogpu.wired_limit_mb, sonst zwei
+#               Drittel bzw. ab 36 GB drei Viertel des Speichers) und was davon noch frei ist
+#   "meminfo" – Systemspeicher, etwa bei Unified Memory (DGX Spark, AMD-APUs wie Strix Halo)
+# Ist eine Quelle eingestellt, gilt nur sie; geht sie nicht, meldet der Agent einen Fehler.
+# Mit gpus zählen nur diese Karten (Nummern wie bei nvidia-smi bzw. Reihenfolge der AMD-Karten),
+# etwa wenn eine Karte für den Desktop oder anderes reserviert ist; ohne Angabe alle. Fehlt eine
+# der Karten, meldet der Agent einen Fehler. Die Karten zeigt der Proxy einzeln an.
+# [memory]
+# source = "auto"
+# gpus = [0, 1]
+
+# Jede Instanz bedient genau ein Modell. Clients sprechen sie über den Proxy mit
+# "model": "<name>" an. {name}, {port} und {gpus} werden im Befehl ersetzt.
+# Mit gpus = [0, 1] läuft die Instanz auf diesen Karten: Der Agent setzt CUDA_VISIBLE_DEVICES
+# und HIP_VISIBLE_DEVICES (sofern env sie nicht selbst setzt), {gpus} wird zu "0,1", und der Proxy
+# prüft vor dem Start den freien Speicher genau dieser Karten (memory_mb gleichmäßig verteilt)
+# und verdrängt dafür bevorzugt Instanzen auf denselben Karten. Mehrere Karten brauchen bei vLLM
+# außerdem --tensor-parallel-size.
+# Die Instanzen lauschen nur auf 127.0.0.1: vLLM prüft keine Keys, über das Netz erreichbar
+# liefe jede Anfrage am Proxy vorbei (Keys, Kontingente, Zeitplan, Sperrliste). Läuft der Proxy
+# auf einem anderen Rechner, braucht es dafür eine eigene Absicherung (Firewall nur für den
+# Proxy oder --api-key).
+
+[[vllm]]
+name = "qwen2.5-0.5b"
+port = 8101
+# Speicher, den die Instanz belegt (Anteil laut --gpu-memory-utilization)
+memory_mb = 1600
+startup_timeout_secs = 600
+command = [
+  "/opt/vllm/bin/vllm", "serve", "Qwen/Qwen2.5-0.5B-Instruct",
+  "--served-model-name", "{name}", "--host", "127.0.0.1", "--port", "{port}",
+  "--gpu-memory-utilization", "0.4", "--max-model-len", "4096", "--dtype", "half",
+]
+env = { HF_HOME = "/srv/models/hf" }
+
+[[vllm]]
+name = "smollm2-360m"
+port = 8102
+memory_mb = 1200
+command = [
+  "/opt/vllm/bin/vllm", "serve", "HuggingFaceTB/SmolLM2-360M-Instruct",
+  "--served-model-name", "{name}", "--host", "127.0.0.1", "--port", "{port}",
+  "--gpu-memory-utilization", "0.3", "--max-model-len", "2048", "--dtype", "half",
+]
+env = { HF_HOME = "/srv/models/hf" }
+
+# Als Container (z. B. auf einer DGX Spark mit dem NVIDIA-Image)
+# [[vllm]]
+# name = "nemotron-fp4"
+# port = 8110
+# memory_mb = 40000
+# gpus = [0]    # mit Docker die Karten über --gpus "device={gpus}" statt "all" übergeben
+# Der Agent setzt VLLM_NO_USAGE_STATS, DO_NOT_TRACK und HF_HUB_DISABLE_TELEMETRY, damit vLLM
+# keine Nutzungsdaten verschickt; in den Container reicht Docker sie nur mit -e weiter:
+# command = ["docker", "run", "--rm", "--name", "vllm-{name}", "--gpus", "all", "-p", "127.0.0.1:{port}:8000",
+#            "-e", "VLLM_NO_USAGE_STATS", "-e", "DO_NOT_TRACK", "-e", "HF_HUB_DISABLE_TELEMETRY",
+#            "nvcr.io/nvidia/vllm:latest", "vllm", "serve", "...", "--served-model-name", "{name}"]
+# Der Agent führt den Stoppbefehl auch aus, wenn der Start zu lange dauert, der Prozess unerwartet
+# endet und beim eigenen Start (Überbleibsel nach einem Absturz); er muss also auch ohne
+# laufenden Container harmlos sein. Höchstens 30 s.
+# stop_command = ["docker", "stop", "vllm-{name}"]

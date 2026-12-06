@@ -1,0 +1,20 @@
+# Einladung, wenn jemand ohne Konto in eine Gruppe aufgenommen wurde
+# Zeilen mit # am Anfang sind Kommentare. Die erste Zeile danach ist der Betreff („Betreff: …“),
+# nach einer Leerzeile folgt der Text. Platzhalter in doppelten geschweiften Klammern werden ersetzt;
+# immer verfügbar ist {{url}} (Adresse der Oberfläche).
+# Platzhalter: {{username}}, {{group}}, {{by}} (wer aufgenommen hat)
+Betreff: Einladung zum Omega AI Proxy (Gruppe {{group}})
+
+Hallo {{username}},
+
+{{by}} hat dich beim Omega AI Proxy in die Gruppe „{{group}}“ aufgenommen. Über den Proxy nutzt du KI-Modelle.
+
+Damit du die Kontingente der Gruppe nutzen kannst, melde dich bitte einmal an:
+
+{{url}}
+
+Hast du noch kein Konto, wähle dort „Registrieren“ oder bitte die Administratoren um einen Zugang.
+
+-- 
+Omega AI Proxy
+{{url}}

@@ -1,0 +1,21 @@
+# Invitation when someone without an account was added to a group
+# University mode (profile = "university")
+# Lines starting with # are comments. The first line after them is the subject ("Subject: ..."),
+# followed by an empty line and the text. Placeholders in double curly braces are replaced;
+# {{url}} (address of the web interface) is always available.
+# Placeholders: {{username}}, {{group}}, {{by}} (who added them)
+Subject: Invitation to the Omega AI Proxy (group {{group}})
+
+Hello {{username}},
+
+{{by}} has added you to the group "{{group}}" on the Omega AI Proxy. The proxy gives you access to the university's AI models.
+
+To use the group's quotas, please register once with your university username and password:
+
+{{url}}
+
+Choose "Register" there. Afterwards you set up a passkey or an authenticator app.
+
+-- 
+Omega AI Proxy
+{{url}}

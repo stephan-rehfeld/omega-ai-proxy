@@ -1,0 +1,15 @@
+listen = "127.0.0.1:9202"
+token = "t2"
+log_dir = "run/logs2"
+
+# Die simulierten Rechner teilen sich einen Testrechner: dessen Speicher und die Differenzen beim
+# Laden sagen über sie nichts. Auf macOS gibt es /proc/meminfo nicht, dann zählen allein die
+# Budgets aus proxy.toml; auf Linux misst der Agent wie bisher den Systemspeicher.
+[memory]
+source = "meminfo"
+
+[[vllm]]
+name = "qwen2.5-0.5b"
+port = 8121
+memory_mb = 600
+command = ["python3", "-I", "../../tools/fake_vllm.py", "--model", "{name}", "--port", "{port}", "--startup-secs", "4"]

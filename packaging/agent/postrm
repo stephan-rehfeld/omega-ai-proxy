@@ -1,0 +1,11 @@
+#!/bin/sh
+set -e
+
+if [ -d /run/systemd/system ]; then
+    systemctl daemon-reload || true
+fi
+if [ "$1" = purge ]; then
+    rm -f /etc/omega/agent.env
+    rm -rf /var/log/omega-agent /var/lib/omega-agent
+    rmdir --ignore-fail-on-non-empty /etc/omega 2>/dev/null || true
+fi

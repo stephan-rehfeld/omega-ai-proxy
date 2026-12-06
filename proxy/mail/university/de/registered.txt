@@ -1,0 +1,22 @@
+# Bestätigung, wenn jemand die Registrierung abgeschlossen hat
+# Hochschulmodus (profile = "university")
+# Zeilen mit # am Anfang sind Kommentare. Die erste Zeile danach ist der Betreff („Betreff: …“),
+# nach einer Leerzeile folgt der Text. Platzhalter in doppelten geschweiften Klammern werden ersetzt;
+# immer verfügbar ist {{url}} (Adresse der Oberfläche).
+# Platzhalter: {{username}}, {{methods}} (eingerichtete Anmeldeverfahren)
+Betreff: Willkommen beim Omega AI Proxy
+
+Hallo {{username}},
+
+deine Registrierung beim Omega AI Proxy ist abgeschlossen. Zum Anmelden hast du eingerichtet:
+{{methods}}
+
+Bewahre deine Wiederherstellungscodes gut auf; mit ihnen kommst du auch ohne dein Gerät in dein Konto.
+
+API-Keys legst du unter {{url}} an. Kontingente teilen dir Lehrende zu.
+
+Wenn du dich nicht registriert hast, antworte bitte nicht auf diese Mail, sondern wende dich an die Administratoren des Proxys.
+
+-- 
+Omega AI Proxy
+{{url}}

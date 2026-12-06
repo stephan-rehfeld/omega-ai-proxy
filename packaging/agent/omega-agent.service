@@ -1,0 +1,27 @@
+[Unit]
+Description=Omega Agent (Speicher melden, vLLM-Instanzen starten und stoppen)
+Documentation=file:///usr/share/doc/omega-agent/README.md
+Wants=network-online.target
+After=network-online.target docker.service
+
+[Service]
+User=omega-agent
+Group=omega-agent
+EnvironmentFile=/etc/omega/agent.env
+ExecStart=/usr/bin/omega-agent -c /etc/omega/agent.toml
+WorkingDirectory=/var/lib/omega-agent
+StateDirectory=omega-agent
+LogsDirectory=omega-agent
+Restart=on-failure
+RestartSec=5
+
+# Kein PrivateDevices: nvidia-smi und vLLM brauchen die GPU
+NoNewPrivileges=true
+ProtectSystem=full
+PrivateTmp=true
+ProtectKernelModules=true
+ProtectControlGroups=true
+LockPersonality=true
+
+[Install]
+WantedBy=multi-user.target

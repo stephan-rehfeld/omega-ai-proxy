@@ -1,0 +1,23 @@
+# Notice to users and group managers who created an uncensored key
+# Lines starting with # are comments. The first line after them is the subject ("Subject: ..."),
+# followed by an empty line and the text. Placeholders in double curly braces are replaced;
+# {{url}} (address of the web interface) is always available.
+# Placeholders: {{username}}, {{key}} (name of the key), {{quota}} ("quota "..."" or "no quota"),
+# {{purpose}} (stated purpose), {{notice}} (what uncensored models may be used for)
+Subject: Your uncensored key "{{key}}"
+
+Hello {{username}},
+
+you have created the uncensored key "{{key}}" on the Omega AI Proxy ({{quota}}). It gives you access to models without content filters.
+
+{{notice}}
+
+Stated purpose: {{purpose}}
+
+Use the key exclusively for this purpose and do not pass it on. Its creation is recorded in the audit log. If you no longer need the key, revoke it under {{url}} > API keys.
+
+If you did not create this key yourself, revoke it immediately and contact the administrators.
+
+-- 
+Omega AI Proxy
+{{url}}

@@ -1,0 +1,35 @@
+# Ein Rechner im Heimnetz mit Ollama: Anmeldung mit Benutzername und Passwort, ohne HTTPS und
+# ohne Mailversand. Wer sich zuerst registriert, muss first_admin sein; danach registriert sich
+# jeder selbst auf der Anmeldeseite.
+#
+# Ollama nur lokal und ohne eigenes Entladen starten, das übernimmt der Proxy:
+#   OLLAMA_HOST=127.0.0.1:11434 OLLAMA_KEEP_ALIVE=-1 ollama serve
+
+# Direkt im Heimnetz erreichbar, ohne Reverse-Proxy
+listen = "0.0.0.0:8000"
+database = "omega.db"
+first_admin = "admin"
+
+[ui]
+# Adresse, unter der die Oberfläche im Browser aufgerufen wird. Ohne HTTPS gibt es keine
+# Passkeys (Browser bieten sie nur auf sicheren Seiten an), Passwort und App gehen trotzdem.
+public_url = "http://ai.home.arpa:8000"
+secure_cookie = false
+subtitle = "Heimnetz"
+
+[auth]
+# Passwort genügt; eine Authenticator-App kann jeder zusätzlich einrichten, Pflicht ist sie nicht
+methods = ["password", "totp"]
+registration = "local"
+min_password_length = 10
+
+[recording]
+key_file = "recording.key"
+
+[[nodes]]
+name = "gpu-pc"
+# Ohne Agent muss der Speicher hier stehen, z. B. eine Karte mit 24 GB
+memory_total_mb = 24576
+# Bleibt frei, etwa für den Desktop auf derselben Karte
+memory_reserve_mb = 1024
+ollama = { url = "http://127.0.0.1:11434" }

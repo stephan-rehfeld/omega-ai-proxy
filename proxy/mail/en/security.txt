@@ -1,0 +1,21 @@
+# Notice when the sign-in of an account has changed (passkey, authenticator app,
+# recovery codes)
+# Lines starting with # are comments. The first line after them is the subject ("Subject: ..."),
+# followed by an empty line and the text. Placeholders in double curly braces are replaced;
+# {{url}} (address of the web interface) is always available.
+# Placeholders: {{username}}, {{change}} (what has changed), {{by}} (who), {{time}}
+Subject: Your sign-in for the Omega AI Proxy has changed
+
+Hello {{username}},
+
+something has changed in the sign-in of your account:
+
+{{change}}
+
+Changed on {{time}} by {{by}}.
+
+If this was not you, please check your passkeys and the authenticator app immediately under {{url}} > Account & security and contact the proxy's administrators.
+
+-- 
+Omega AI Proxy
+{{url}}

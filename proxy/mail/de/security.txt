@@ -1,0 +1,21 @@
+# Hinweis, wenn sich die Anmeldung eines Kontos geändert hat (Passkey, Authenticator-App,
+# Wiederherstellungscodes)
+# Zeilen mit # am Anfang sind Kommentare. Die erste Zeile danach ist der Betreff („Betreff: …“),
+# nach einer Leerzeile folgt der Text. Platzhalter in doppelten geschweiften Klammern werden ersetzt;
+# immer verfügbar ist {{url}} (Adresse der Oberfläche).
+# Platzhalter: {{username}}, {{change}} (was sich geändert hat), {{by}} (wer), {{time}}
+Betreff: Deine Anmeldung beim Omega AI Proxy wurde geändert
+
+Hallo {{username}},
+
+an der Anmeldung deines Kontos hat sich etwas geändert:
+
+{{change}}
+
+Geändert am {{time}} von {{by}}.
+
+Warst du das nicht, prüfe bitte sofort unter {{url}} > Konto & Sicherheit deine Passkeys und die Authenticator-App und wende dich an die Administratoren des Proxys.
+
+-- 
+Omega AI Proxy
+{{url}}

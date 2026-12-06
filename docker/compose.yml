@@ -1,0 +1,71 @@
+# Omega AI Proxy mit Ollama in Docker (English below)
+#
+#   cd docker && docker compose up -d
+#   docker compose logs proxy        # Zusammenfassung der Einrichtung beim ersten Start
+#   docker compose exec ollama ollama pull qwen3:8b
+#
+# Beim ersten Start richtet omega-proxy init die Konfiguration aus den Variablen OMEGA_INIT_*
+# ein (Schlüssel wie bei omega-proxy init); danach gilt, was im Volume config steht. Ändern:
+#   docker compose exec proxy sh -c 'cat /etc/omega/config.toml'
+#   docker compose run --rm proxy omega-proxy -c /etc/omega/config.toml --as admin key create mein-key
+#
+# Omega AI Proxy with Ollama in Docker. On the first start omega-proxy init writes the
+# configuration from the OMEGA_INIT_* variables (keys as for omega-proxy init); afterwards the
+# file in the config volume applies.
+
+services:
+  proxy:
+    # Fertiges Image aus den Releases / ready-made image from the releases:
+    #   image: ghcr.io/stephan-rehfeld/omega-proxy:latest
+    image: omega-proxy
+    build: ..
+    restart: unless-stopped
+    depends_on: [ollama]
+    ports:
+      # Heimnetz ohne HTTPS: auf allen Adressen. Hinter einem Reverse-Proxy auf dem Rechner
+      # stattdessen "127.0.0.1:8000:8000" und OMEGA_TRUSTED_PROXIES setzen.
+      # Home network without HTTPS: on all addresses. Behind a reverse proxy on the host use
+      # "127.0.0.1:8000:8000" instead and set OMEGA_TRUSTED_PROXIES.
+      - "8000:8000"
+    environment:
+      OMEGA_INIT_DEPLOYMENT: homelab               # homelab | https | ldap | team
+      OMEGA_INIT_PUBLIC_URL: http://ai.home.arpa:8000
+      OMEGA_INIT_FIRST_ADMIN: admin
+      OMEGA_INIT_LANGUAGE: en                      # de | en
+      OMEGA_INIT_OLLAMA: "yes"
+      OMEGA_INIT_OLLAMA_URL: http://ollama:11434
+      OMEGA_INIT_MEMORY_MB: "24576"                # Speicher für Modelle / memory for models
+      # Der Reverse-Proxy kommt über das Docker-Netz; nur dann X-Forwarded-For vertrauen
+      # The reverse proxy comes through the Docker network; only then trust X-Forwarded-For
+      # OMEGA_TRUSTED_PROXIES: 172.16.0.0/12
+    volumes:
+      - config:/etc/omega
+      - data:/var/lib/omega
+    # Ein nativ installierter omega-agent auf dem Rechner ist so als host.docker.internal
+    # erreichbar / a natively installed omega-agent is reachable as host.docker.internal
+    extra_hosts:
+      - "host.docker.internal:host-gateway"
+
+  ollama:
+    image: ollama/ollama:latest
+    restart: unless-stopped
+    environment:
+      # Entladen entscheidet der Proxy / the proxy decides about unloading
+      OLLAMA_KEEP_ALIVE: "-1"
+      OLLAMA_MAX_LOADED_MODELS: "4"
+    volumes:
+      - ollama:/root/.ollama
+    # Nicht veröffentlicht: Ollama prüft keine Keys / not published: Ollama checks no keys
+    # NVIDIA-GPU (NVIDIA Container Toolkit):
+    # deploy:
+    #   resources:
+    #     reservations:
+    #       devices:
+    #         - driver: nvidia
+    #           count: all
+    #           capabilities: [gpu]
+
+volumes:
+  config:
+  data:
+  ollama:

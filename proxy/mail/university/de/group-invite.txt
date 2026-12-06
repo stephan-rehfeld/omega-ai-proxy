@@ -1,0 +1,21 @@
+# Einladung, wenn jemand ohne Konto in eine Gruppe aufgenommen wurde
+# Hochschulmodus (profile = "university")
+# Zeilen mit # am Anfang sind Kommentare. Die erste Zeile danach ist der Betreff („Betreff: …“),
+# nach einer Leerzeile folgt der Text. Platzhalter in doppelten geschweiften Klammern werden ersetzt;
+# immer verfügbar ist {{url}} (Adresse der Oberfläche).
+# Platzhalter: {{username}}, {{group}}, {{by}} (wer aufgenommen hat)
+Betreff: Einladung zum Omega AI Proxy (Gruppe {{group}})
+
+Hallo {{username}},
+
+{{by}} hat dich beim Omega AI Proxy in die Gruppe „{{group}}“ aufgenommen. Über den Proxy nutzt du die KI-Modelle der Hochschule.
+
+Damit du die Kontingente der Gruppe nutzen kannst, registriere dich bitte einmal mit Benutzername und Passwort der Hochschule:
+
+{{url}}
+
+Wähle dort „Registrieren“. Danach richtest du einen Passkey oder eine Authenticator-App ein.
+
+-- 
+Omega AI Proxy
+{{url}}

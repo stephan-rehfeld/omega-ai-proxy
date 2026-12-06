@@ -1,0 +1,19 @@
+# Notice when a person or their group was assigned a quota
+# Lines starting with # are comments. The first line after them is the subject ("Subject: ..."),
+# followed by an empty line and the text. Placeholders in double curly braces are replaced;
+# {{url}} (address of the web interface) is always available.
+# Placeholders: {{username}}, {{quota}} (name), {{target}} ("you" or "your group "...""),
+# {{describe}} (limits, times and models), {{by}} (who assigned it)
+Subject: New quota: {{quota}}
+
+Hello {{username}},
+
+{{by}} has assigned the quota "{{quota}}" to {{target}} on the Omega AI Proxy:
+
+{{describe}}
+
+Under {{url}} > API keys you can create a key for this quota. If you do not have an account there yet, first choose "Register" or ask the administrators for access.
+
+-- 
+Omega AI Proxy
+{{url}}

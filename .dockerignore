@@ -1,0 +1,17 @@
+target/
+private/
+.git/
+.github/
+.claude/
+**/node_modules/
+tests/multispark/run/
+tests/multispark/proxy.toml
+tests/multispark/ldap.local.toml
+docs/screenshots/
+*.db
+*.db-*
+recording.key
+config.toml
+agent.toml
+!packaging/proxy/config.toml
+!packaging/agent/agent.toml

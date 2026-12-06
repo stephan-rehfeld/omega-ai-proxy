@@ -1,0 +1,33 @@
+#!/bin/sh
+set -e
+
+if [ "$1" = configure ]; then
+    if ! getent passwd omega-agent >/dev/null; then
+        useradd --system --user-group --home-dir /var/lib/omega-agent --no-create-home \
+            --shell /usr/sbin/nologin --comment "Omega Agent" omega-agent
+    fi
+    # vLLM läuft auf der Spark als Container; Zugriff auf Docker entspricht Root-Rechten
+    if getent group docker >/dev/null; then
+        usermod -aG docker omega-agent
+    else
+        echo "omega-agent: group docker is missing; install Docker, then again: dpkg-reconfigure omega-agent"
+    fi
+    install -d -o omega-agent -g omega-agent -m 0750 /var/lib/omega-agent /var/log/omega-agent
+
+    # Gemeinsames Geheimnis mit dem Proxy, einmal erzeugt und bei Updates beibehalten
+    if [ ! -e /etc/omega/agent.env ]; then
+        umask 027
+        printf 'OMEGA_AGENT_TOKEN=%s\n' "$(od -An -N24 -tx1 /dev/urandom | tr -d ' \n')" > /etc/omega/agent.env
+        chown root:omega-agent /etc/omega/agent.env
+        echo "omega-agent: token created in /etc/omega/agent.env; \"sudo omega-proxy init\" enters it at the proxy"
+    fi
+
+    if [ -d /run/systemd/system ]; then
+        systemctl daemon-reload
+        if [ -z "$2" ]; then
+            echo "omega-agent: if the proxy runs here too, \"sudo omega-proxy init\" sets up both; for an additional machine: sudo omega-agent init"
+        else
+            systemctl try-restart omega-agent.service || true
+        fi
+    fi
+fi

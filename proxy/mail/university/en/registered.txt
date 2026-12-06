@@ -1,0 +1,22 @@
+# Confirmation when someone has completed registration
+# University mode (profile = "university")
+# Lines starting with # are comments. The first line after them is the subject ("Subject: ..."),
+# followed by an empty line and the text. Placeholders in double curly braces are replaced;
+# {{url}} (address of the web interface) is always available.
+# Placeholders: {{username}}, {{methods}} (sign-in methods set up)
+Subject: Welcome to the Omega AI Proxy
+
+Hello {{username}},
+
+your registration with the Omega AI Proxy is complete. You have set up for signing in:
+{{methods}}
+
+Keep your recovery codes safe; with them you can get into your account even without your device.
+
+You create API keys under {{url}}. Lecturers assign quotas to you.
+
+If you did not register, please do not reply to this email but contact the proxy's administrators.
+
+-- 
+Omega AI Proxy
+{{url}}

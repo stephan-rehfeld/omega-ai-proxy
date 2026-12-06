@@ -1,0 +1,11 @@
+{
+  "name": "omega-ui-tests",
+  "private": true,
+  "description": "Rendertest der Oberfläche gegen einen laufenden Proxy (tests/multispark)",
+  "scripts": {
+    "test": "node render_test.js http://127.0.0.1:8000"
+  },
+  "devDependencies": {
+    "jsdom": "24.1.3"
+  }
+}

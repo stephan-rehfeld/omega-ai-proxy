@@ -1,0 +1,91 @@
+# Konfiguration des Omega AI Proxy (aus dem Debian-Paket), deutsche Fassung. Zum Verwenden nach
+# /etc/omega/config.toml kopieren; am einfachsten richtet sudo omega-proxy init die Datei ein.
+#
+# Vor dem ersten Start anpassen: public_url, den Token des Agenten (aus /etc/omega/agent.env) und
+# die Engines des Rechners. Dann: systemctl enable --now omega-agent omega-proxy
+# Alle Einstellungen mit Erklärung: /usr/share/doc/omega-proxy/config.example.de.toml; fertige
+# Konfigurationen für Heimnetz, Verzeichnis (LDAP) und Team in /usr/share/doc/omega-proxy/examples/de/.
+#
+# Kommandozeile als Betreiber:
+#   sudo -u omega omega-proxy -c /etc/omega/config.toml --as admin ...
+#
+# Alle Pfade sind absolut, damit Dienst und Kommandozeile dieselben Dateien verwenden.
+
+# Erreichbar nur über den HTTPS-Reverse-Proxy auf demselben Rechner (etwa Caddy oder nginx). Ohne
+# Reverse-Proxy im Heimnetz: "0.0.0.0:8000", public_url mit http:// und "passkey" aus
+# auth.methods nehmen (Browser bieten Passkeys nur über HTTPS an).
+listen = "127.0.0.1:8000"
+database = "/var/lib/omega/omega.db"
+# Immer Administrator: wird beim Start angelegt und lässt sich weder zurückstufen noch sperren.
+# Registriert sich als Erstes auf der Anmeldeseite („Registrieren“), vorher niemand sonst.
+first_admin = "admin"
+# Sprache der Installation: "de" oder "en". Gilt auf der Anmeldeseite, für alle ohne eigene Wahl
+# (unter Konto & Sicherheit) und für Log und Audit-Log des Dienstes. Die Kommandozeile spricht die
+# Sprache des Systems.
+language = "de"
+
+[scheduler]
+# Mindestverweildauer eines geladenen Modells, bevor es verdrängt werden darf
+min_resident_secs = 120
+# Maximale Wartezeit einer Anfrage auf ihr Modell
+max_wait_secs = 300
+# So lange vor Beginn eines Pins wird das Modell geladen
+pin_preload_secs = 300
+# Obergrenze für das Laden bei Ollama und llama.cpp (vLLM begrenzt der Agent selbst)
+load_timeout_secs = 900
+
+[ui]
+session_days = 7
+secure_cookie = true     # Cookie nur über HTTPS
+# Adresse der Oberfläche im Browser. Passkeys sind an diesen Hostnamen gebunden: Ändert er sich,
+# müssen alle ihre Passkeys neu anlegen.
+public_url = "https://ai.example.org"
+totp_issuer = "Omega AI Proxy"
+# subtitle = "Beispiel GmbH"   # Zeile unter „Omega AI Proxy“ in der Oberfläche
+
+# Jeder registriert sich selbst mit Benutzername, E-Mail-Adresse und Passwort und richtet danach
+# einen Passkey oder eine Authenticator-App ein; das Passwort allein meldet dann nicht mehr an (die
+# App fragt Passwort und Code ab).
+# Mit "password" in methods genügt das Passwort allein. Registrierung über ein Verzeichnis:
+# examples/de/ldap.toml; nur Administratoren legen Konten an: registration = "none".
+[auth]
+methods = ["passkey", "totp"]
+registration = "local"
+min_password_length = 10
+
+# Mails (Link per Mail, Bestätigung der Adresse, Hinweise) über einen SMTP-Server; ohne [mail]
+# bleiben sie im Postausgang. Mit Mailanbieter siehe examples/de/homelab-https-mail.toml.
+# [mail]
+# smtp_server = "smtp.example.org"
+# encryption = "starttls"
+# username = "ai@example.org"
+# password_file = "/etc/omega/smtp-password"
+# from = "Omega AI Proxy <ai@example.org>"
+# templates = "/var/lib/omega/mail"
+
+# Metriken für Prometheus unter /metrics; Token etwa aus `openssl rand -hex 32`
+# [metrics]
+# token_file = "/etc/omega/metrics-token"
+
+[dashboard]
+sample_secs = 60
+retention_days = 90
+
+[recording]
+# Hauptschlüssel für Aufzeichnungen; wird beim ersten Start angelegt. Gehört nicht neben die
+# Datenbank in ein Backup.
+key_file = "/var/lib/omega/recording.key"
+
+[[nodes]]
+name = "gpu1"
+# Ohne memory_total_mb fragt der Proxy den Agenten (NVIDIA, AMD, macOS oder /proc/meminfo).
+# Bleibt frei für Betriebssystem und Dienste
+memory_reserve_mb = 2000
+# Token aus OMEGA_AGENT_TOKEN in /etc/omega/agent.env
+agent = { url = "http://127.0.0.1:9100", token = "TOKEN-AUS-AGENT-ENV" }
+ollama = { url = "http://127.0.0.1:11434" }
+llamacpp = { url = "http://127.0.0.1:8081" }
+
+# Vom Administrator festgelegter Speicherbedarf in MB; hat Vorrang vor der Messung
+[nodes.model_memory_mb]
+# "ollama/qwen3:32b" = 24000

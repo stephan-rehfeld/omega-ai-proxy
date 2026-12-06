@@ -1,0 +1,19 @@
+# Hinweis, wenn einer Person oder ihrer Gruppe ein Kontingent zugeteilt wurde
+# Zeilen mit # am Anfang sind Kommentare. Die erste Zeile danach ist der Betreff („Betreff: …“),
+# nach einer Leerzeile folgt der Text. Platzhalter in doppelten geschweiften Klammern werden ersetzt;
+# immer verfügbar ist {{url}} (Adresse der Oberfläche).
+# Platzhalter: {{username}}, {{quota}} (Name), {{target}} („dir“ oder „deiner Gruppe „…““),
+# {{describe}} (Grenzen, Zeiten und Modelle), {{by}} (wer zugeteilt hat)
+Betreff: Neues Kontingent: {{quota}}
+
+Hallo {{username}},
+
+{{by}} hat {{target}} beim Omega AI Proxy das Kontingent „{{quota}}“ zugeteilt:
+
+{{describe}}
+
+Unter {{url}} > API-Keys legst du einen Key für dieses Kontingent an. Hast du dort noch kein Konto, wähle zuerst „Registrieren“ oder bitte die Administratoren um einen Zugang.
+
+-- 
+Omega AI Proxy
+{{url}}

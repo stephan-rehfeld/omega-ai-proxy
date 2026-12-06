@@ -1,0 +1,61 @@
+# Organisation mit Verzeichnis (OpenLDAP, FreeIPA, Active Directory): Wer im Verzeichnis steht,
+# registriert sich bei der ersten Anmeldung mit seinem Passwort von dort und richtet dann einen
+# Passkey oder eine Authenticator-App ein. Danach dient das Verzeichnis-Passwort nicht mehr zum
+# Anmelden. Ein täglicher Abgleich deaktiviert Konten, die aus dem Verzeichnis verschwinden.
+# Prüfen mit
+#   omega-proxy -c ldap.toml ldap find BENUTZER | ldap search NAME | ldap login BENUTZER
+
+listen = "127.0.0.1:8000"
+database = "omega.db"
+# Ein Benutzername aus dem Verzeichnis; meldet sich wie alle anderen über das LDAP an
+first_admin = "jdoe"
+
+[ui]
+public_url = "https://ai.example.org"
+secure_cookie = true
+subtitle = "Beispiel GmbH"
+
+[auth]
+methods = ["passkey", "totp", "magic_link"]
+registration = "ldap"
+
+[ldap]
+server = "ldap.example.org"
+# TLS von Anfang an (Port 636); "starttls" für ldap:// mit StartTLS auf Port 389
+encryption = "ldaps"
+base_dn = "ou=people,dc=example,dc=org"
+user_filter = "(&(objectClass=inetOrgPerson)(uid={username}))"
+# Dienstkonto für die Suche; ohne wird anonym gesucht
+bind_dn = "cn=omega,ou=services,dc=example,dc=org"
+bind_password = "ERSETZEN"
+# Active Directory statt OpenLDAP:
+# base_dn = "dc=example,dc=org"
+# user_filter = "(&(objectClass=user)(sAMAccountName={username})(!(userAccountControl:1.2.840.113556.1.4.803:=2)))"
+# username_attribute = "sAMAccountName"
+# search_attributes = ["sAMAccountName", "givenName", "sn", "mail"]
+# bind_dn = "CN=omega,OU=Dienstkonten,DC=example,DC=org"
+
+[mail]
+# Relay im eigenen Netz, das Mails dieses Rechners ohne Anmeldung annimmt
+smtp_server = "relay.example.org"
+encryption = "starttls"
+smtp_port = 25
+from = "Omega AI Proxy <ai@example.org>"
+templates = "mail"
+
+[privacy]
+# Nutzungsdaten mit Personenbezug nach 13 Monaten löschen; Kontingente gelten dann höchstens
+# zwölf Monate
+expire_usage = true
+
+[recording]
+key_file = "recording.key"
+
+[[nodes]]
+name = "gpu1"
+memory_reserve_mb = 2048
+# Der Agent meldet den Speicher und startet vLLM-Instanzen (siehe agent.example.de.toml);
+# Token aus `openssl rand -hex 32`, derselbe wie beim Agenten
+agent = { url = "http://127.0.0.1:9100", token = "ERSETZEN" }
+ollama = { url = "http://127.0.0.1:11434" }
+llamacpp = { url = "http://127.0.0.1:8081" }

@@ -1,0 +1,20 @@
+# Confirmation of the email address for local registration (auth.verify_email)
+# Lines starting with # are comments. The first line after them is the subject ("Subject: ..."),
+# followed by an empty line and the text. Placeholders in double curly braces are replaced;
+# {{url}} (address of the web interface) is always available.
+# Placeholders: {{username}}, {{link}}, {{hours}} (validity in hours)
+Subject: Please confirm your registration with the Omega AI Proxy
+
+Hello {{username}},
+
+use this link to confirm your email address and complete your registration with the Omega AI Proxy; you will need the password you chose when registering:
+
+{{link}}
+
+The link is valid for {{hours}} hours and only once. After that you have to register again.
+
+If you did not register, you can ignore this email; no account is created without confirmation.
+
+--
+Omega AI Proxy
+{{url}}

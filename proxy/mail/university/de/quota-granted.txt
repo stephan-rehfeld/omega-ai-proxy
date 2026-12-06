@@ -1,0 +1,20 @@
+# Hinweis, wenn einer Person oder ihrer Gruppe ein Kontingent zugeteilt wurde
+# Hochschulmodus (profile = "university")
+# Zeilen mit # am Anfang sind Kommentare. Die erste Zeile danach ist der Betreff („Betreff: …“),
+# nach einer Leerzeile folgt der Text. Platzhalter in doppelten geschweiften Klammern werden ersetzt;
+# immer verfügbar ist {{url}} (Adresse der Oberfläche).
+# Platzhalter: {{username}}, {{quota}} (Name), {{target}} („dir“ oder „deiner Gruppe „…““),
+# {{describe}} (Grenzen, Zeiten und Modelle), {{by}} (wer zugeteilt hat)
+Betreff: Neues Kontingent: {{quota}}
+
+Hallo {{username}},
+
+{{by}} hat {{target}} beim Omega AI Proxy das Kontingent „{{quota}}“ zugeteilt:
+
+{{describe}}
+
+Unter {{url}} > API-Keys legst du einen Key für dieses Kontingent an. Bist du dort noch nicht registriert, wähle zuerst „Registrieren“ und melde dich einmal mit Benutzername und Passwort der Hochschule an.
+
+-- 
+Omega AI Proxy
+{{url}}

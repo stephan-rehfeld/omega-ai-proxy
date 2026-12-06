@@ -1,0 +1,45 @@
+# One machine behind an HTTPS reverse proxy (such as Caddy, see README.md in this folder), Ollama
+# and llama.cpp, mail through a mail provider. Everyone registers themselves and confirms their
+# address by mail; the password serves only for the first sign-in, after that it is passkey,
+# authenticator app or link by mail.
+#
+# Engines only locally; the proxy takes care of loading and unloading:
+#   OLLAMA_HOST=127.0.0.1:11434 OLLAMA_KEEP_ALIVE=-1 ollama serve
+#   llama-server --host 127.0.0.1 --port 8081 --models-dir /srv/models/gguf \
+#                --no-models-autoload --models-max 4
+
+language = "en"
+# Only for the reverse proxy on the same machine
+listen = "127.0.0.1:8000"
+database = "omega.db"
+first_admin = "admin"
+
+[ui]
+# Passkeys are bound to this host name; if it changes, everyone has to create their passkeys again
+public_url = "https://ai.example.org"
+secure_cookie = true
+
+[auth]
+methods = ["passkey", "totp", "magic_link"]
+registration = "local"
+verify_email = true
+
+[mail]
+smtp_server = "smtp.example.org"
+# STARTTLS is required; without it sending aborts (port 587). "tls" for port 465.
+encryption = "starttls"
+username = "ai@example.org"
+# Only the password, readable only by the proxy (root:omega, 0640)
+password_file = "/etc/omega/smtp-password"
+from = "Omega AI Proxy <ai@example.org>"
+templates = "mail"
+
+[recording]
+key_file = "recording.key"
+
+[[nodes]]
+name = "gpu-pc"
+memory_total_mb = 24576
+memory_reserve_mb = 1024
+ollama = { url = "http://127.0.0.1:11434" }
+llamacpp = { url = "http://127.0.0.1:8081" }

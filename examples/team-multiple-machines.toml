@@ -1,0 +1,49 @@
+# Small team with two GPU servers: only administrators create accounts, with an initial password
+# ("Users" in the interface or `omega-proxy user add NAME --email …` and `user password NAME`).
+# On the first sign-in everyone sets up a passkey or an authenticator app; after that the password
+# no longer works. Without sending mail.
+#
+# The proxy runs on gpu1 behind an HTTPS reverse proxy. An omega-agent runs on both machines; the
+# one on gpu2 listens on the network ("0.0.0.0:9100"), and a firewall opens its port only to gpu1.
+
+language = "en"
+listen = "127.0.0.1:8000"
+database = "omega.db"
+first_admin = "admin"
+
+[ui]
+public_url = "https://ai.team.example.org"
+secure_cookie = true
+subtitle = "AI team"
+
+[auth]
+methods = ["passkey", "totp"]
+registration = "none"
+min_password_length = 12
+
+[scheduler]
+# A model stays loaded for at least five minutes before it may be evicted
+min_resident_secs = 300
+# This much must remain free after loading; protects machines with unified memory
+min_free_mb = 4000
+
+[recording]
+key_file = "recording.key"
+
+[[nodes]]
+name = "gpu1"
+memory_reserve_mb = 2048
+agent = { url = "http://127.0.0.1:9100", token = "REPLACE-GPU1" }
+ollama = { url = "http://127.0.0.1:11434" }
+llamacpp = { url = "http://127.0.0.1:8081" }
+
+[[nodes]]
+name = "gpu2"
+memory_reserve_mb = 2048
+# The engines of gpu2 listen on the network there, with a firewall open only to gpu1
+agent = { url = "http://gpu2.lan:9100", token = "REPLACE-GPU2" }
+ollama = { url = "http://gpu2.lan:11434" }
+
+# Memory requirement by hand if the measurement does not fit; takes precedence
+[nodes.model_memory_mb]
+# "ollama/qwen3:32b" = 24000

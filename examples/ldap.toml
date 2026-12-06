@@ -1,0 +1,61 @@
+# Organisation with a directory (OpenLDAP, FreeIPA, Active Directory): whoever is in the directory
+# registers on the first sign-in with their password from there and then sets up a passkey or an
+# authenticator app. After that the directory password no longer works for signing in. A daily
+# comparison deactivates accounts that disappear from the directory.
+# Check with
+#   omega-proxy -c ldap.toml ldap find USER | ldap search NAME | ldap login USER
+
+language = "en"
+listen = "127.0.0.1:8000"
+database = "omega.db"
+# A user name from the directory; signs in through LDAP like everyone else
+first_admin = "jdoe"
+
+[ui]
+public_url = "https://ai.example.org"
+secure_cookie = true
+subtitle = "Example Ltd"
+
+[auth]
+methods = ["passkey", "totp", "magic_link"]
+registration = "ldap"
+
+[ldap]
+server = "ldap.example.org"
+# TLS from the start (port 636); "starttls" for ldap:// with StartTLS on port 389
+encryption = "ldaps"
+base_dn = "ou=people,dc=example,dc=org"
+user_filter = "(&(objectClass=inetOrgPerson)(uid={username}))"
+# Service account for searching; without it, the search is anonymous
+bind_dn = "cn=omega,ou=services,dc=example,dc=org"
+bind_password = "REPLACE"
+# Active Directory instead of OpenLDAP:
+# base_dn = "dc=example,dc=org"
+# user_filter = "(&(objectClass=user)(sAMAccountName={username})(!(userAccountControl:1.2.840.113556.1.4.803:=2)))"
+# username_attribute = "sAMAccountName"
+# search_attributes = ["sAMAccountName", "givenName", "sn", "mail"]
+# bind_dn = "CN=omega,OU=Service Accounts,DC=example,DC=org"
+
+[mail]
+# Relay on your own network that accepts mail from this machine without authentication
+smtp_server = "relay.example.org"
+encryption = "starttls"
+smtp_port = 25
+from = "Omega AI Proxy <ai@example.org>"
+templates = "mail"
+
+[privacy]
+# Delete personal usage data after 13 months; quotas are then valid for at most twelve months
+expire_usage = true
+
+[recording]
+key_file = "recording.key"
+
+[[nodes]]
+name = "gpu1"
+memory_reserve_mb = 2048
+# The agent reports the memory and starts vLLM instances (see agent.example.toml);
+# token from `openssl rand -hex 32`, the same as for the agent
+agent = { url = "http://127.0.0.1:9100", token = "REPLACE" }
+ollama = { url = "http://127.0.0.1:11434" }
+llamacpp = { url = "http://127.0.0.1:8081" }

@@ -1,0 +1,41 @@
+[package]
+name = "omega-agent"
+description = "Agent des Omega AI Proxy auf jedem Rechner"
+edition.workspace = true
+version.workspace = true
+license.workspace = true
+
+[dependencies]
+anyhow.workspace = true
+axum.workspace = true
+clap.workspace = true
+libc = "0.2"
+reqwest.workspace = true
+serde.workspace = true
+serde_json.workspace = true
+tokio.workspace = true
+toml.workspace = true
+tracing.workspace = true
+tracing-subscriber.workspace = true
+
+# Debian-Paket, gebaut mit packaging/build-deb.sh auf der Spark
+[package.metadata.deb]
+maintainer = "Stephan Rehfeld <stephan.rehfeld@th-nuernberg.de>"
+copyright = "Stephan Rehfeld"
+extended-description = "Agent des Omega AI Proxy: meldet den belegten Speicher eines Rechners und startet und stoppt die vLLM-Instanzen."
+section = "net"
+priority = "optional"
+depends = "$auto, passwd"
+recommends = "docker.io | docker-ce"
+maintainer-scripts = "../packaging/agent"
+conf-files = ["/etc/omega/agent.toml"]
+assets = [
+    ["target/release/omega-agent", "usr/bin/", "755"],
+    ["../packaging/agent/agent.toml", "etc/omega/agent.toml", "644"],
+    ["../packaging/agent/omega-agent.service", "lib/systemd/system/", "644"],
+    ["../packaging/agent/agent.de.toml", "usr/share/doc/omega-agent/agent.de.toml", "644"],
+    ["../agent.example.toml", "usr/share/doc/omega-agent/agent.example.toml", "644"],
+    ["../agent.example.de.toml", "usr/share/doc/omega-agent/agent.example.de.toml", "644"],
+    ["../LICENSE", "usr/share/doc/omega-agent/LICENSE", "644"],
+    ["../target/licenses/omega-agent.txt", "usr/share/doc/omega-agent/THIRD-PARTY-LICENSES", "644"],
+]

@@ -1,0 +1,92 @@
+# Configuration of the Omega AI Proxy (from the Debian package). A German version is in
+# /usr/share/doc/omega-proxy/config.de.toml.
+#
+# Easiest: sudo omega-proxy init (asks the questions and writes this file).
+# By hand, adapt before the first start: public_url, the agent's token (from
+# /etc/omega/agent.env) and the machine's engines. Then: systemctl enable --now omega-agent omega-proxy
+# All settings with explanations: /usr/share/doc/omega-proxy/config.example.toml; ready-made
+# configurations for home network, directory (LDAP) and team in /usr/share/doc/omega-proxy/examples/.
+#
+# Command line as operator:
+#   sudo -u omega omega-proxy -c /etc/omega/config.toml --as admin ...
+#
+# All paths are absolute so that the service and the command line use the same files.
+
+# Reachable only through the HTTPS reverse proxy on the same machine (such as Caddy or nginx).
+# Without a reverse proxy on a home network: "0.0.0.0:8000", public_url with http:// and remove
+# "passkey" from auth.methods (browsers offer passkeys only over HTTPS).
+listen = "127.0.0.1:8000"
+database = "/var/lib/omega/omega.db"
+# Always an administrator: created at startup and can be neither demoted nor blocked. Registers
+# first on the sign-in page ("Register"), nobody else before.
+first_admin = "admin"
+# Language of the installation: "de" or "en". Applies on the sign-in page, for everyone without
+# their own choice (under Account & security) and to the log and audit log of the service. The
+# command line speaks the system language.
+language = "en"
+
+[scheduler]
+# Minimum residence time of a loaded model before it may be evicted
+min_resident_secs = 120
+# Maximum time a request waits for its model
+max_wait_secs = 300
+# The model is loaded this long before a pin starts
+pin_preload_secs = 300
+# Upper limit for loading with Ollama and llama.cpp (the agent limits vLLM itself)
+load_timeout_secs = 900
+
+[ui]
+session_days = 7
+secure_cookie = true     # cookie only over HTTPS
+# Address of the interface in the browser. Passkeys are bound to this host name: if it changes,
+# everyone has to create their passkeys again.
+public_url = "https://ai.example.org"
+totp_issuer = "Omega AI Proxy"
+# subtitle = "Example Ltd"   # line below "Omega AI Proxy" in the interface
+
+# Everyone registers themselves with user name, email address and password and then sets up a
+# passkey or an authenticator app; the password alone then no longer signs in (the app asks for
+# password and code). With
+# "password" in methods the password alone is enough. Registration through a directory:
+# examples/ldap.toml; only administrators create accounts: registration = "none".
+[auth]
+methods = ["passkey", "totp"]
+registration = "local"
+min_password_length = 10
+
+# Mail (sign-in link, address confirmation, notices) through an SMTP server; without [mail] mails
+# stay in the outbox. With a mail provider see examples/homelab-https-mail.toml.
+# [mail]
+# smtp_server = "smtp.example.org"
+# encryption = "starttls"
+# username = "ai@example.org"
+# password_file = "/etc/omega/smtp-password"
+# from = "Omega AI Proxy <ai@example.org>"
+# templates = "/var/lib/omega/mail"
+
+# Prometheus metrics under /metrics; token for example from `openssl rand -hex 32`
+# [metrics]
+# token_file = "/etc/omega/metrics-token"
+
+[dashboard]
+sample_secs = 60
+retention_days = 90
+
+[recording]
+# Master key for recordings; created on the first start. Does not belong in a backup next to the
+# database.
+key_file = "/var/lib/omega/recording.key"
+
+[[nodes]]
+name = "gpu1"
+# Without memory_total_mb the proxy asks the agent (NVIDIA, AMD, macOS or /proc/meminfo).
+# Stays free for the operating system and services
+memory_reserve_mb = 2000
+# Token from OMEGA_AGENT_TOKEN in /etc/omega/agent.env
+agent = { url = "http://127.0.0.1:9100", token = "TOKEN-FROM-AGENT-ENV" }
+ollama = { url = "http://127.0.0.1:11434" }
+llamacpp = { url = "http://127.0.0.1:8081" }
+
+# Memory requirement in MB set by the administrator; takes precedence over the measurement
+[nodes.model_memory_mb]
+# "ollama/qwen3:32b" = 24000

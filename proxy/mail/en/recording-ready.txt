@@ -1,0 +1,13 @@
+# Notice when a debugging recording is finished. It contains no contents.
+# Lines starting with # are comments. The first line after them is the subject ("Subject: ..."),
+# followed by an empty line and the text. Placeholders in double curly braces are replaced;
+# {{url}} (address of the web interface) is always available.
+# Placeholders: {{key}} (name of the API key), {{reason}}, {{count}} (entries), {{until}}, {{link}}
+Subject: Recording for the key {{key}} is ready
+
+The recording for the API key "{{key}}" has ended ({{reason}}, {{count}} entries).
+
+It is available for download until {{until}}, only after the owner signs in:
+{{link}}
+
+Afterwards it is deleted; after a complete download, ten minutes later.

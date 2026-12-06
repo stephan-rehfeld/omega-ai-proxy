@@ -1,0 +1,23 @@
+# Hinweis an User und Gruppenleiter, die sich einen uncensored Key angelegt haben
+# Zeilen mit # am Anfang sind Kommentare. Die erste Zeile danach ist der Betreff („Betreff: …“),
+# nach einer Leerzeile folgt der Text. Platzhalter in doppelten geschweiften Klammern werden ersetzt;
+# immer verfügbar ist {{url}} (Adresse der Oberfläche).
+# Platzhalter: {{username}}, {{key}} (Name des Keys), {{quota}} („Kontingent „…““ oder „ohne Kontingent“),
+# {{purpose}} (angegebener Zweck), {{notice}} (wofür uncensored Modelle genutzt werden dürfen)
+Betreff: Dein uncensored Key „{{key}}“
+
+Hallo {{username}},
+
+du hast dir beim Omega AI Proxy den uncensored Key „{{key}}“ angelegt ({{quota}}). Mit ihm erreichst du Modelle ohne Inhaltsfilter.
+
+{{notice}}
+
+Angegebener Zweck: {{purpose}}
+
+Nutze den Key ausschließlich für diesen Zweck und gib ihn nicht weiter. Das Anlegen ist im Audit-Log vermerkt. Brauchst du den Key nicht mehr, widerrufe ihn unter {{url}} > API-Keys.
+
+Hast du diesen Key nicht selbst angelegt, widerrufe ihn sofort und melde dich bei den Administratoren.
+
+--
+Omega AI Proxy
+{{url}}

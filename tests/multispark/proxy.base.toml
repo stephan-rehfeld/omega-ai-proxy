@@ -1,0 +1,55 @@
+listen = "127.0.0.1:8000"
+database = "run/test.db"
+first_admin = "admin"
+# Die Tests prüfen Meldungen mit den Texten des Hochschulmodus (Lecturer)
+profile = "university"
+
+[ui]
+
+# Die Testskripte melden sich mit Passwörtern aus der Datenbank an (omega-proxy user password)
+[auth]
+methods = ["passkey", "totp", "password"]
+# Mit tests/multispark/ldap.local.toml (nicht im Repo) stellt start.sh auf "ldap" um
+registration = "local"
+min_password_length = 4
+
+# Metriken für Prometheus unter /metrics (metrics_test.py)
+[metrics]
+token = "metrics-test-token-0123456789"
+
+[dashboard]
+sample_secs = 2
+
+[recording]
+key_file = "run/recording.key"
+max_duration_secs = 40
+ready_secs = 20
+max_entry_kb = 4
+
+[scheduler]
+min_resident_secs = 5
+max_wait_secs = 30
+reconcile_secs = 5
+pin_preload_secs = 15
+
+[[nodes]]
+name = "spark1"
+memory_total_mb = 1200
+agent = { url = "http://127.0.0.1:9201", token = "t1" }
+ollama = { url = "http://127.0.0.1:11441" }
+llamacpp = { url = "http://127.0.0.1:8181" }
+
+[nodes.model_memory_mb]
+"llamacpp/qwen3-0.6b" = 600
+"llamacpp/smollm2-135m" = 300
+
+[[nodes]]
+name = "spark2"
+memory_total_mb = 1000
+agent = { url = "http://127.0.0.1:9202", token = "t2" }
+ollama = { url = "http://127.0.0.1:11442" }
+
+[[nodes]]
+name = "spark3"
+memory_total_mb = 800
+ollama = { url = "http://127.0.0.1:11443" }

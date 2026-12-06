@@ -1,0 +1,16 @@
+# Notice when someone with an account was added to a group
+# Lines starting with # are comments. The first line after them is the subject ("Subject: ..."),
+# followed by an empty line and the text. Placeholders in double curly braces are replaced;
+# {{url}} (address of the web interface) is always available.
+# Placeholders: {{username}}, {{group}}, {{by}} (who added them)
+Subject: You are now in the group {{group}}
+
+Hello {{username}},
+
+{{by}} has added you to the group "{{group}}" on the Omega AI Proxy. You can use the group's quotas for your API keys:
+
+{{url}}
+
+-- 
+Omega AI Proxy
+{{url}}

@@ -1,0 +1,13 @@
+# Hinweis, wenn eine Aufzeichnung für Debugging fertig ist. Sie enthält keine Inhalte.
+# Zeilen mit # am Anfang sind Kommentare. Die erste Zeile danach ist der Betreff („Betreff: …“),
+# nach einer Leerzeile folgt der Text. Platzhalter in doppelten geschweiften Klammern werden ersetzt;
+# immer verfügbar ist {{url}} (Adresse der Oberfläche).
+# Platzhalter: {{key}} (Name des API-Keys), {{reason}}, {{count}} (Einträge), {{until}}, {{link}}
+Betreff: Aufzeichnung für den Key {{key}} liegt bereit
+
+Die Aufzeichnung für den API-Key »{{key}}« ist beendet ({{reason}}, {{count}} Einträge).
+
+Sie liegt bis {{until}} zum Herunterladen bereit, nur nach Anmeldung des Inhabers:
+{{link}}
+
+Danach wird sie gelöscht, nach vollständigem Download zehn Minuten später.

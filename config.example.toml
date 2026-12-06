@@ -1,0 +1,162 @@
+# All proxy settings with explanations; a German version is in config.example.de.toml. Ready-made
+# configurations for typical deployments (home network, directory, team) are in examples/.
+
+# Ollama API at the root and under /ollama, llama-server under /llamacpp, vLLM under /vllm.
+# Behind a reverse proxy on the same machine "127.0.0.1:8000".
+listen = "0.0.0.0:8000"
+database = "omega.db"
+# Always an administrator: created or made administrator at startup, and can be neither demoted
+# nor blocked. This is how you get in after the setup; this account appoints further
+# administrators in the interface.
+first_admin = "admin"
+# Language of the installation: "de" or "en"; without it the system language (locale). Applies on
+# the sign-in page, for everyone without their own choice (under Account & security) and in the
+# log and audit log of the service. The command line always speaks the system language.
+language = "en"
+# Wording of the texts in interface, mails and messages: "general" (default, neutral; the role
+# for managing groups and quotas is called group manager) or "university" (role lecturer, area
+# teaching, the university's directory and login)
+# profile = "general"
+
+[scheduler]
+# Minimum residence time of a loaded model before it may be evicted
+min_resident_secs = 60
+# Maximum time a request waits for its model
+max_wait_secs = 300
+# Reconciliation with the actual state of the engines
+reconcile_secs = 15
+# Initial value as long as a model has not been measured and the file size is unknown
+default_model_mb = 2000
+# Margin on the file size (KV cache, buffers) as long as not measured
+size_factor = 1.6
+# The model is loaded this long before a pin starts
+pin_preload_secs = 300
+# This much memory must still be free according to the agent after loading (no check without an agent)
+min_free_mb = 4000
+# Upper limit for loading with Ollama and llama.cpp (the agent limits vLLM itself)
+load_timeout_secs = 900
+
+[ui]
+session_days = 7
+secure_cookie = true     # cookie only over HTTPS; turn off for http://localhost
+# Address of the interface in the browser. Passkeys are bound to this host name: if it changes,
+# everyone has to create their passkeys again. For local testing "http://localhost:8000".
+public_url = "https://ai.example.org"
+totp_issuer = "Omega AI Proxy"   # name of the entry in the authenticator app
+# subtitle = "Example Ltd"       # line below "Omega AI Proxy" in the interface; none without a value
+# Reverse proxies besides loopback whose X-Forwarded-For counts (address or network), for
+# example when the proxy runs in Docker and the reverse proxy comes through the Docker network
+# trusted_proxies = ["172.16.0.0/12"]
+
+# Sign-in and registration. Without this section: passkey and authenticator app, with [mail]
+# also magic link; registration through [ldap] if present, otherwise administrators create
+# accounts.
+[auth]
+# What the sign-in page offers: "passkey", "totp" (authenticator app), "magic_link" (requires
+# [mail]) and "password". With "password" the password alone is enough. Without it, the password
+# serves only for the first sign-in (registration, initial password, after a reset) to set up a
+# passkey or app.
+methods = ["passkey", "totp", "magic_link"]
+# Sign-in with the authenticator app also asks for the password, because the code alone could be
+# guessed across many accounts. Without a value on, except with unencrypted [ldap] (the password
+# would then go to the directory in plain text at every sign-in).
+# totp_password = true
+# Where new accounts come from:
+#   "ldap"  – on the first sign-in with the password from the directory (requires [ldap])
+#   "local" – by people themselves on the sign-in page with user name, email address and
+#             password; as long as first_admin has not registered, only first_admin may register
+#   "none"  – only administrators create accounts (interface or `omega-proxy user add`)
+registration = "ldap"
+# Only with "local": the account is created only when the person opens the link in the mail (requires [mail])
+# verify_email = false
+# Minimum length of new passwords (local registration, initial passwords, changing the password)
+# min_password_length = 10
+
+# Sign-in and people search through a directory (OpenLDAP, FreeIPA, Active Directory; an example
+# for AD is in examples/ldap.toml). With auth.registration = "ldap", whoever signs in for the
+# first time is registered (role user, email from the directory). Check with
+#   omega-proxy ldap find USER | ldap search NAME | ldap login USER (password via stdin)
+[ldap]
+server = "ldap.example.org"
+# port = 636                 # 389 if unset, 636 with ldaps
+# none: unencrypted (passwords in plain text!), starttls: ldap:// with StartTLS, ldaps: TLS
+encryption = "ldaps"
+# tls_verify = true          # verify the certificate; turn off only for testing
+base_dn = "dc=example,dc=org"
+# {username} is inserted escaped
+user_filter = "(uid={username})"
+# Without a service account the search is anonymous
+# bind_dn = "cn=omega,ou=services,dc=example,dc=org"
+# bind_password = "…"
+# username_attribute = "uid"
+# name_attribute = "displayName"
+# mail_attribute = "mail"
+# People search: every word must be at the start of one of these attributes
+# search_attributes = ["uid", "givenName", "sn", "mail"]
+# person_filter = "(objectClass=person)"
+# search_limit = 20
+# timeout_secs = 10
+
+# Mail: magic-link sign-in, confirmation of registration, notices about changes to passkeys and
+# authenticator app, about being added to groups (without an account as an invitation) and about
+# new quotas. Without [mail], mails stay in the outbox. Check with
+#   omega-proxy mail test ADDRESS
+[mail]
+smtp_server = "smtp.example.org"
+# smtp_port = 587
+# Encryption:
+#   "none"          – unencrypted
+#   "opportunistic" – STARTTLS if the server offers it, otherwise unencrypted (default)
+#   "starttls"      – STARTTLS is required, otherwise sending aborts (port 587)
+#   "tls"           – TLS from the start (port 465)
+# Without smtp_port: 465 for "tls", 587 for "starttls", otherwise 25. A relay that accepts the
+# machine without authentication needs neither username nor password.
+encryption = "starttls"
+# Authentication at the SMTP server, for example with a mail provider; only with "starttls" or
+# "tls". Best keep the password in a separate file that only the proxy may read.
+username = "ai@example.org"
+password_file = "/etc/omega/smtp-password"
+# password = "…"           # alternatively directly here
+from = "Omega AI Proxy <ai@example.org>"
+# Mail templates; the proxy creates missing ones at startup, edited ones are kept and apply
+# without a restart
+templates = "mail-templates"
+
+[privacy]
+# Retention period: automatically delete personal usage data (requests, summaries, counters per
+# key and quota) after 13 months; a quota is then valid for at most twelve months. Without this
+# setting the proxy deletes nothing by itself.
+expire_usage = false
+
+# Prometheus metrics under /metrics, fetched with this token (not with an API key). Without
+# [metrics] the endpoint does not exist. People and keys do not appear in the metrics.
+# [metrics]
+# token_file = "/etc/omega/metrics-token"   # only the token, e.g. from `openssl rand -hex 32`
+# token = "…"                               # alternatively directly here
+
+[dashboard]
+sample_secs = 60        # interval between utilisation samples
+retention_days = 90     # how long they are kept
+
+[recording]
+# Master key for recordings; created on the first start (readable only by the owner)
+key_file = "recording.key"
+max_count = 100
+max_duration_secs = 604800   # 7 days
+ready_secs = 3600            # one hour to download
+max_entry_kb = 1024
+
+[[nodes]]
+name = "gpu1"
+# Without memory_total_mb the proxy asks the agent (NVIDIA, AMD, macOS or /proc/meminfo, see
+# [memory] in agent.example.toml).
+# memory_total_mb = 4096
+memory_reserve_mb = 300
+# Token from `openssl rand -hex 32`, the same as for the agent (agent.example.toml)
+agent = { url = "http://127.0.0.1:9100", token = "REPLACE" }
+ollama = { url = "http://127.0.0.1:11434" }
+llamacpp = { url = "http://127.0.0.1:8081" }
+
+# Memory requirement in MB set by the administrator; takes precedence over the measurement
+[nodes.model_memory_mb]
+# "llamacpp/qwen3-0.6b" = 900
