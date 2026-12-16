@@ -139,12 +139,14 @@ const ICONS = {
   refresh: ['path M13.5 8a5.5 5.5 0 1 1-1.6-3.9M13.5 2v3.5H10'],
   info: ['circle 8 8 6.5', 'path M8 7.2v4M8 4.8h.01'],
   arrow: ['path M2.5 8h11M9.5 4l4 4-4 4'],
-  // Modalitäten: Text, Bild, Video, Audio, Embedding
+  // Modalitäten: Text, Bild, Video, Audio, Embedding, Relevanz
   'm.text': ['path M3 3.5h10M8 3.5v9.5M6 13h4'],
   'm.image': ['rect 2 3 12 10', 'circle 5.5 6.5 1.2', 'path M2.5 12 6 8.5l2.5 2.5 2-2 3 3'],
   'm.video': ['rect 1.5 4 9 8', 'path M10.5 7 14.5 5v6l-4-2'],
   'm.audio': ['path M2 8h.5M4.5 5.5v5M7 3v10M9.5 5v6M12 6.5v3M14 8h.01'],
   'm.embedding': ['path M5 2.5H3v11h2M11 2.5h2v11h-2', 'path M6.25 8h.01M8 8h.01M9.75 8h.01'],
+  // Relevanz (Reranker): eine Rangliste, oben der längste Balken
+  'm.score': ['path M2.5 4h11M2.5 8h7.5M2.5 12h4'],
 };
 
 function icon(name, size = 16) {
@@ -206,7 +208,7 @@ const uncTag = (on) => (on ? [' ', h('span', { class: 'chip uncensored', title: 
 // Was ein Modell als Eingabe versteht und was es erzeugt, in fester Reihenfolge; die Namen
 // stehen in der Sprachdatei unter mod.<Modalität>
 const INPUTS = ['text', 'image', 'video', 'audio'];
-const OUTPUTS = ['text', 'embedding', 'image', 'audio'];
+const OUTPUTS = ['text', 'embedding', 'score', 'image', 'audio'];
 const modName = (m) => t('mod.' + m);
 
 /** Icon einer Modalität; `on` false zeigt, was das Modell nicht kann */
@@ -236,6 +238,7 @@ const MODEL_FILTERS = [
   ['audio', (m) => m.input.includes('audio')],
   ['video', (m) => m.input.includes('video')],
   ['embedding', (m) => m.output.includes('embedding')],
+  ['score', (m) => m.output.includes('score')],
 ];
 
 // ---------- Seiten ----------
@@ -1900,7 +1903,7 @@ function endpointsCard(models) {
         h('tr', {}, h('td', { colspan: 3 }, list(engine))),
       ];
     })))),
-    models.length ? h('div', { class: 'legend' }, INPUTS.concat('embedding').map((m) => h('span', {}, modIcon(m), modName(m))),
+    models.length ? h('div', { class: 'legend' }, INPUTS.concat('embedding', 'score').map((m) => h('span', {}, modIcon(m), modName(m))),
       h('span', {}, h('span', { class: 'mod unknown', 'aria-hidden': 'true' }, '?'), t('mod.unknown_short')), h('span', {}, t('mod.legend'))) : null,
     h('span', { class: 'hint' }, t('endpoints.all_names')),
     h('span', { class: 'hint' }, t('endpoints.which_models')

@@ -3,6 +3,22 @@
 Every release has a section `## X.Y.Z`; `tools/release.sh` and the release workflow take the
 release notes from it. English first, German below.
 
+## 1.3.2
+
+### English
+
+- Model catalog: new output "relevance" for rerankers. The agent now also reports the task a vLLM
+  instance is started with (`--task score` …), and the proxy recognises rerankers by it or by a
+  `…ForSequenceClassification` architecture; previously they appeared as embedding or text
+  models. The model list under "Endpoints" can be filtered for rerankers.
+
+### Deutsch
+
+- Modellkatalog: neue Ausgabe „Relevanz“ für Reranker. Der Agent meldet jetzt auch, als was eine
+  vLLM-Instanz startet (`--task score` …), und der Proxy erkennt Reranker daran oder an einer
+  Architektur `…ForSequenceClassification`; bisher erschienen sie als Embedding- oder
+  Text-Modelle. Die Modellliste unter „Endpunkte“ lässt sich nach Rerankern filtern.
+
 ## 1.3.1
 
 ### English

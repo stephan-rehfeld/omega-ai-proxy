@@ -28,7 +28,8 @@ use crate::{
 /// Was ein Modell als Eingabe verstehen kann, in fester Reihenfolge
 pub const INPUTS: [&str; 4] = ["text", "image", "video", "audio"];
 /// Was ein Modell erzeugen kann, in fester Reihenfolge
-pub const OUTPUTS: [&str; 4] = ["text", "embedding", "image", "audio"];
+/// "score": Relevanzwerte, wie ein Reranker sie liefert
+pub const OUTPUTS: [&str; 5] = ["text", "embedding", "score", "image", "audio"];
 /// Längster Einsatzzweck; er steht in einer Zeile neben dem Modell
 pub const MAX_PURPOSE: usize = 120;
 
@@ -216,7 +217,8 @@ const AUDIO: [&str; 7] = [
     "Whisper", "Audio", "Voxtral", "Ultravox", "Omni", "Speech", "Gemma3n",
 ];
 
-/// vLLM: Eckdaten aus der config.json laut Agent (`architectures`, `sub_configs`, `pooling`)
+/// vLLM: Eckdaten aus der config.json laut Agent (`architectures`, `sub_configs`, `pooling`,
+/// `pooling_task`)
 pub fn from_vllm(facts: &Value) -> Option<Detection> {
     let strings = |key: &str| -> Vec<String> {
         facts
@@ -239,6 +241,8 @@ pub fn from_vllm(facts: &Value) -> Option<Detection> {
         .get("pooling")
         .and_then(Value::as_bool)
         .unwrap_or(false);
+    // Ältere Agenten melden nur pooling, nicht wofür
+    let task = facts.get("pooling_task").and_then(Value::as_str);
     let any = |parts: &[&str]| archs.iter().any(|a| parts.iter().any(|p| a.contains(p)));
     let has_sub = |name: &str| subs.iter().any(|s| s == name);
     // Whisper und Verwandte hören nur zu
@@ -256,18 +260,25 @@ pub fn from_vllm(facts: &Value) -> Option<Detection> {
     if has_sub("audio_config") || any(&AUDIO) {
         input.push("audio");
     }
-    // Reine Encoder (BertModel, XLMRobertaModel …) liefern Embeddings
+    // Reine Encoder (BertModel, XLMRobertaModel …) liefern Embeddings; Reranker sind meist
+    // Cross-Encoder mit einem Kopf zur Klassifikation (…ForSequenceClassification) und liefern
+    // Relevanzwerte, ebenso alles, was mit --task score oder classify läuft
     let encoder = archs
         .iter()
         .all(|a| a.ends_with("Model") && !a.contains("For"));
-    let output = if pooling || encoder {
-        "embedding"
-    } else {
-        "text"
+    let classifier = any(&["ForSequenceClassification"]);
+    let output = match task {
+        Some("score" | "classify" | "reward") => "score",
+        Some("embed" | "embedding") => "embedding",
+        _ if classifier => "score",
+        _ if pooling || encoder => "embedding",
+        _ => "text",
     };
     let mut raw = archs.join(", ");
-    if pooling {
-        raw.push_str(", pooling");
+    match task {
+        Some(task) => raw.push_str(&format!(", pooling: {task}")),
+        None if pooling => raw.push_str(", pooling"),
+        None => {}
     }
     Some(Detection {
         input: ordered(&names(&input), &INPUTS),
@@ -592,6 +603,28 @@ mod tests {
             (pooled.output, pooled.raw.as_str()),
             (s(&["embedding"]), "Qwen3ForCausalLM, pooling")
         );
+        // Reranker: an der Architektur oder an --task score
+        let reranker =
+            from_vllm(&json!({ "architectures": ["XLMRobertaForSequenceClassification"] }))
+                .unwrap();
+        assert_eq!(
+            (reranker.input, reranker.output),
+            (s(&["text"]), s(&["score"]))
+        );
+        let scored = from_vllm(&json!({
+            "architectures": ["Qwen3ForCausalLM"], "pooling": true, "pooling_task": "score",
+        }))
+        .unwrap();
+        assert_eq!(
+            (scored.output, scored.raw.as_str()),
+            (s(&["score"]), "Qwen3ForCausalLM, pooling: score")
+        );
+        // Ausdrücklich als Embedding gestartet, auch mit Kopf zur Klassifikation
+        let embed = from_vllm(&json!({
+            "architectures": ["BertForSequenceClassification"], "pooling": true, "pooling_task": "embed",
+        }))
+        .unwrap();
+        assert_eq!(embed.output, s(&["embedding"]));
         let llm = from_vllm(&json!({ "architectures": ["LlamaForCausalLM"] })).unwrap();
         assert_eq!((llm.input, llm.output), (s(&["text"]), s(&["text"])));
         assert!(from_vllm(&json!({})).is_none());
@@ -725,6 +758,10 @@ mod tests {
         assert_eq!(
             ordered(&s(&["audio", "text", "foo", "text"]), &INPUTS),
             s(&["text", "audio"])
+        );
+        assert_eq!(
+            ordered(&s(&["text", "score"]), &OUTPUTS),
+            s(&["text", "score"])
         );
     }
 }

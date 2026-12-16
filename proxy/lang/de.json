@@ -1207,5 +1207,7 @@
  "err.model_purpose_long": "der Einsatzzweck ist zu lang (höchstens {max} Zeichen)",
  "catalog.purpose_in": "Einsatzzweck ({language})",
  "catalog.purpose_install": "Sprache der Installation: gilt auch, wo eine Übersetzung fehlt",
- "err.purpose_language": "unbekannte Sprache für den Einsatzzweck: {language}"
+ "err.purpose_language": "unbekannte Sprache für den Einsatzzweck: {language}",
+ "mod.score": "Relevanz",
+ "endpoints.filter_score": "Reranker"
 }

@@ -22,6 +22,9 @@ pub struct ModelFacts {
     pub sub_configs: Vec<String>,
     /// Läuft die Instanz als Embedding-/Pooling-Modell (--task embed, --runner pooling …)?
     pub pooling: bool,
+    /// Die Aufgabe dazu, wie im Startbefehl: "embed", "score" (Reranker), "classify" …
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub pooling_task: Option<String>,
 }
 
 /// Das Modell, das der Startbefehl lädt: das Argument nach `serve` oder nach `--model`
@@ -42,9 +45,11 @@ pub fn model_argument(command: &[String]) -> Option<&str> {
     after_serve
 }
 
-/// Ob der Startbefehl die Instanz als Embedding- oder Pooling-Modell startet
-pub fn is_pooling(command: &[String]) -> bool {
+/// Als was der Startbefehl die Instanz startet, wenn als Embedding-, Reranking- oder
+/// Pooling-Modell: der Wert von --task, --runner oder --convert, etwa "embed" oder "score"
+pub fn pooling_task(command: &[String]) -> Option<String> {
     let mut args = command.iter().map(String::as_str).peekable();
+    let mut found = None;
     while let Some(arg) = args.next() {
         let (flag, value) = match arg.split_once('=') {
             Some((f, v)) if f.starts_with("--") => (f, Some(v)),
@@ -58,10 +63,14 @@ pub fn is_pooling(command: &[String]) -> bool {
             value,
             "embed" | "embedding" | "pooling" | "score" | "reward" | "classify"
         ) {
-            return true;
+            // --runner pooling sagt nur, dass es gepoolt wird; --convert oder --task sagt, wofür
+            if value != "pooling" {
+                return Some(value.to_string());
+            }
+            found = Some(value.to_string());
         }
     }
-    false
+    found
 }
 
 /// Verzeichnis des Caches von Hugging Face; Umgebung der Instanz vor der des Agenten
@@ -103,7 +112,7 @@ fn config_path(model: &str, env: &HashMap<String, String>) -> Option<PathBuf> {
 }
 
 /// Eckdaten aus dem Inhalt einer config.json
-pub fn facts_from_config(config: &Value, pooling: bool) -> ModelFacts {
+pub fn facts_from_config(config: &Value, pooling_task: Option<String>) -> ModelFacts {
     let architectures = config
         .get("architectures")
         .and_then(Value::as_array)
@@ -127,7 +136,8 @@ pub fn facts_from_config(config: &Value, pooling: bool) -> ModelFacts {
     ModelFacts {
         architectures,
         sub_configs,
-        pooling,
+        pooling: pooling_task.is_some(),
+        pooling_task,
     }
 }
 
@@ -135,7 +145,7 @@ pub fn facts_from_config(config: &Value, pooling: bool) -> ModelFacts {
 pub fn facts(command: &[String], env: &HashMap<String, String>) -> Option<ModelFacts> {
     let path = config_path(model_argument(command)?, env)?;
     let config: Value = serde_json::from_str(&std::fs::read_to_string(path).ok()?).ok()?;
-    Some(facts_from_config(&config, is_pooling(command)))
+    Some(facts_from_config(&config, pooling_task(command)))
 }
 
 #[cfg(test)]
@@ -172,16 +182,34 @@ mod tests {
 
     #[test]
     fn recognizes_pooling_models() {
-        assert!(is_pooling(&cmd(&["vllm", "serve", "m", "--task", "embed"])));
-        assert!(is_pooling(&cmd(&[
-            "vllm",
-            "serve",
-            "m",
-            "--runner=pooling"
-        ])));
-        assert!(!is_pooling(&cmd(&[
-            "vllm", "serve", "m", "--task", "generate"
-        ])));
+        let task = |args: &[&str]| pooling_task(&cmd(args));
+        assert_eq!(
+            task(&["vllm", "serve", "m", "--task", "embed"]).as_deref(),
+            Some("embed")
+        );
+        assert_eq!(
+            task(&["vllm", "serve", "m", "--task=score"]).as_deref(),
+            Some("score")
+        );
+        assert_eq!(
+            task(&["vllm", "serve", "m", "--runner=pooling"]).as_deref(),
+            Some("pooling")
+        );
+        // --convert sagt genauer, wofür, egal in welcher Reihenfolge
+        assert_eq!(
+            task(&[
+                "vllm",
+                "serve",
+                "m",
+                "--runner",
+                "pooling",
+                "--convert",
+                "classify"
+            ])
+            .as_deref(),
+            Some("classify")
+        );
+        assert_eq!(task(&["vllm", "serve", "m", "--task", "generate"]), None);
     }
 
     #[test]
@@ -193,11 +221,12 @@ mod tests {
             "rope_config": 1,
         });
         assert_eq!(
-            facts_from_config(&config, false),
+            facts_from_config(&config, None),
             ModelFacts {
                 architectures: vec!["Qwen2_5_VLForConditionalGeneration".into()],
                 sub_configs: vec!["text_config".into(), "vision_config".into()],
                 pooling: false,
+                pooling_task: None,
             }
         );
     }

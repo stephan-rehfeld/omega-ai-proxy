@@ -1207,5 +1207,7 @@
  "err.model_purpose_long": "the purpose is too long (at most {max} characters)",
  "catalog.purpose_in": "Purpose ({language})",
  "catalog.purpose_install": "Installation language: also used where a translation is missing",
- "err.purpose_language": "unknown language for the purpose: {language}"
+ "err.purpose_language": "unknown language for the purpose: {language}",
+ "mod.score": "Relevance",
+ "endpoints.filter_score": "Rerankers"
 }

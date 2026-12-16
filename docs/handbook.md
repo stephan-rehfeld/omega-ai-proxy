@@ -513,8 +513,8 @@ everything in the audit log.
 ## Model catalog
 
 The "Model catalog" page (administration) shows for every offered model what it understands as
-**input** (text, image, video, audio), what it produces as **output** (text, embedding, image,
-audio) and what it is meant for (**purpose**, one short sentence of up to 120 characters per
+**input** (text, image, video, audio), what it produces as **output** (text, embedding, relevance,
+image, audio) and what it is meant for (**purpose**, one short sentence of up to 120 characters per
 language; if a language is missing, the text in the installation language is used).
 Everyone signed in sees this under "Endpoints" on the API keys page: the modalities as icons
 (input on the left, output on the right), the purpose below the name and filters such as
@@ -527,7 +527,7 @@ again" asks about all of them right away:
 |---|---|---|
 | Ollama | `capabilities` from `/api/show` (`vision` → image, `audio` → audio, `embedding` → embedding) | without loading the model |
 | llama.cpp | `modalities` from `/props?model=…` (`vision`, `audio`) | only while the model is loaded; otherwise the router might load it to answer |
-| vLLM | The agent reads the model's `config.json` (`architectures`, `vision_config`, `audio_config`) and recognises embedding models by `--task embed` or `--runner pooling` | once the file exists: in the model directory if the command names a path, otherwise in the Hugging Face cache (`HF_HUB_CACHE`, `HF_HOME/hub`, `~/.cache/huggingface/hub`) |
+| vLLM | The agent reads the model's `config.json` (`architectures`, `vision_config`, `audio_config`) and recognises embedding models by `--task embed` or `--runner pooling`, rerankers by `--task score` or a `…ForSequenceClassification` architecture | once the file exists: in the model directory if the command names a path, otherwise in the Hugging Face cache (`HF_HUB_CACHE`, `HF_HOME/hub`, `~/.cache/huggingface/hub`) |
 
 - "Edit" opens a dialog with input, output and one field per language for the purpose. What an
   administrator sets there applies instead of the detection ("by hand"); a green
@@ -539,6 +539,11 @@ again" asks about all of them right away:
 - For vLLM the proxy goes by the architectures: Qwen2/2.5/3-VL, LLaVA-OneVision, InternVL and
   similar ones also understand video, Whisper only audio. If an instance is restricted with
   `--limit-mm-per-prompt`, the proxy does not see that; adjust it by hand.
+- **Relevance** is the output of a reranker: it receives a query and documents as text and returns
+  a score per document for how well it fits. It is addressed via the engine's endpoint (such as
+  `/llamacpp/v1/rerank`), not via `/openai-api/v1`, because the OpenAI API has none for it.
+  llama.cpp does not reveal in `/props` whether it runs with `--reranking`; enter such models by
+  hand.
 - Changes are in the audit log (`model.info`).
 
 ## Schedule
@@ -1089,7 +1094,7 @@ The agent's interface (all with `Authorization: Bearer <token>`):
 | Endpoint | Purpose |
 |---|---|
 | `GET /v1/memory` | total and used memory |
-| `GET /v1/vllm` | instances with state (`stopped`, `starting`, `running`, `stopping`, `failed`) and, once the model's `config.json` can be found, `model` (`architectures`, `sub_configs`, `pooling`) for the [model catalog](#model-catalog) |
+| `GET /v1/vllm` | instances with state (`stopped`, `starting`, `running`, `stopping`, `failed`) and, once the model's `config.json` can be found, `model` (`architectures`, `sub_configs`, `pooling`, `pooling_task`) for the [model catalog](#model-catalog) |
 | `POST /v1/vllm/start` `{"name": …}` | start an instance; ready as soon as its `/health` answers |
 | `POST /v1/vllm/stop` `{"name": …}` | stop an instance; answers when the process has ended |
 
