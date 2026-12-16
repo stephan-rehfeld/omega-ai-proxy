@@ -16,6 +16,8 @@ use std::{
 
 use anyhow::{Context, Result, bail};
 use serde::{Deserialize, Serialize};
+
+use crate::model::ModelFacts;
 use tokio::{
     process::{Child, Command},
     sync::Mutex,
@@ -114,6 +116,9 @@ pub struct Status {
     pub pid: Option<u32>,
     /// So lange darf der Start dauern; der Proxy wartet ebenso lange, bevor er ihn abbricht
     pub startup_timeout_secs: u64,
+    /// Eckdaten des Modells, soweit seine config.json zu finden ist (siehe [`crate::model`])
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub model: Option<ModelFacts>,
 }
 
 struct Instance {
@@ -127,6 +132,8 @@ struct Instance {
     /// Stoppbefehl nach Absturz oder Zeitlimit, der nebenher läuft. Solange er läuft, startet
     /// die Instanz nicht neu: er träfe sonst die neue.
     cleanup: Option<tokio::task::JoinHandle<bool>>,
+    /// Eckdaten des Modells; gesucht, bis die config.json da ist (vLLM lädt sie beim ersten Start)
+    facts: Option<ModelFacts>,
 }
 
 impl Instance {
@@ -165,6 +172,7 @@ impl Instance {
             error: self.error.clone(),
             pid: self.pid,
             startup_timeout_secs: self.cfg.startup_timeout_secs,
+            model: self.facts.clone(),
         }
     }
 }
@@ -282,6 +290,7 @@ impl Manager {
                     pid: None,
                     generation: 0,
                     cleanup: None,
+                    facts: None,
                 }))
             })
             .collect();
@@ -340,7 +349,13 @@ impl Manager {
     pub async fn list(&self) -> Vec<Status> {
         let mut list = Vec::new();
         for inst in &self.instances {
-            list.push(inst.lock().await.status());
+            let mut inst = inst.lock().await;
+            if inst.facts.is_none() {
+                let command: Vec<String> =
+                    inst.cfg.command.iter().map(|a| inst.cfg.fill(a)).collect();
+                inst.facts = crate::model::facts(&command, &inst.cfg.env);
+            }
+            list.push(inst.status());
         }
         list
     }
@@ -831,6 +846,7 @@ mod tests {
 
     #[tokio::test]
     async fn becomes_running_when_health_answers() {
+        let logs = crate::test_log::capture();
         // Kleiner Server, der wie vLLM auf /health antwortet; {port} setzt der Agent ein
         let script = "import http.server, sys\n\
             class H(http.server.BaseHTTPRequestHandler):\n\
@@ -852,10 +868,21 @@ mod tests {
         let pid = wait_for(&m, "r", State::Running).await.pid.unwrap();
         assert_eq!(m.stop("r").await.unwrap().state, State::Stopped);
         assert!(gone(pid).await);
+        let text = logs.text();
+        for de_en in [
+            [
+                format!("r: gestartet (PID Some({pid}))"),
+                format!("r: started (PID Some({pid}))"),
+            ],
+            ["r: bereit nach".into(), "r: ready after".into()],
+        ] {
+            assert!(de_en.iter().any(|t| text.contains(t)), "{de_en:?}: {text}");
+        }
     }
 
     #[tokio::test]
     async fn crash_is_failed_with_log_tail() {
+        let logs = crate::test_log::capture();
         let m = manager(
             "crash",
             vec![instance(
@@ -868,12 +895,21 @@ mod tests {
         let s = wait_for(&m, "c", State::Failed).await;
         assert!(s.error.unwrap().contains("CUDA out of memory"));
         assert_eq!(s.pid, None);
+        // Auch im Journal steht, woran es lag
+        let text = logs.text();
+        assert!(
+            text.contains("c: Prozess unerwartet beendet")
+                || text.contains("c: process ended unexpectedly"),
+            "{text}"
+        );
+        assert!(text.contains("CUDA out of memory"), "{text}");
         // Die nächste Anfrage startet sie neu
         assert_eq!(m.start("c").await.unwrap().state, State::Starting);
     }
 
     #[tokio::test]
     async fn startup_timeout_kills_instance() {
+        let logs = crate::test_log::capture();
         let mut cfg = instance("t", free_port(), &["sleep", "30"]);
         cfg.startup_timeout_secs = 0;
         let m = manager("timeout", vec![cfg]);
@@ -887,6 +923,15 @@ mod tests {
             assert!(Instant::now() < deadline, "Prozess läuft noch");
             tokio::time::sleep(Duration::from_millis(100)).await;
         }
+        let text = logs.text();
+        assert!(
+            text.contains("t: nicht bereit nach 0 s") || text.contains("t: not ready after 0 s"),
+            "{text}"
+        );
+        assert!(
+            text.contains("t: Start dauert zu lange") || text.contains("t: start takes too long"),
+            "{text}"
+        );
     }
 
     #[tokio::test]
@@ -1039,6 +1084,7 @@ mod tests {
 
     #[tokio::test]
     async fn busy_port_runs_stop_command() {
+        let logs = crate::test_log::capture();
         let dir = log_dir("busy-port");
         let marker = dir.join("gestoppt");
         let port = free_port();
@@ -1050,6 +1096,12 @@ mod tests {
         assert!(matches!(m.start("c").await, Err(Error::Conflict(_))));
         assert_eq!(std::fs::read_to_string(&marker).unwrap().trim(), "c");
         assert_eq!(status(&m, "c").await.state, State::Stopped);
+        let text = logs.text();
+        assert!(
+            text.contains(&format!("c: Port {port} belegt"))
+                || text.contains(&format!("c: port {port} in use")),
+            "{text}"
+        );
     }
 
     #[tokio::test]
@@ -1064,6 +1116,7 @@ mod tests {
 
     #[tokio::test]
     async fn clean_up_runs_stop_commands() {
+        let logs = crate::test_log::capture();
         let dir = log_dir("clean-up");
         let marker = dir.join("gestoppt");
         let mut a = instance("a", free_port(), &["true"]);
@@ -1073,6 +1126,270 @@ mod tests {
         let m = Manager::new(vec![a, b], dir).unwrap();
         m.clean_up().await;
         assert_eq!(std::fs::read_to_string(&marker).unwrap().trim(), "a");
+        let text = logs.text();
+        assert!(
+            text.contains("a: Überbleibsel") || text.contains("a: leftover"),
+            "{text}"
+        );
+        assert!(!text.contains("b: "), "{text}");
+    }
+
+    #[tokio::test]
+    async fn failed_stop_command_is_reported() {
+        let logs = crate::test_log::capture();
+        let cmd = ["sh", "-c", "echo kein Container >&2; exit 1"].map(String::from);
+        assert!(!run_stop_command("x", &cmd).await);
+        let missing = ["/gibt/es/nicht".to_string()];
+        assert!(!run_stop_command("y", &missing).await);
+        let text = logs.text();
+        assert!(
+            text.contains("x: Stoppbefehl endete mit")
+                || text.contains("x: stop command ended with"),
+            "{text}"
+        );
+        assert!(text.contains("kein Container"), "{text}");
+        assert!(
+            text.contains("y: Stoppbefehl gescheitert") || text.contains("y: stop command failed"),
+            "{text}"
+        );
+    }
+
+    #[tokio::test]
+    async fn hanging_stop_command_is_aborted() {
+        let logs = crate::test_log::capture();
+        let started = Instant::now();
+        let cmd = ["sleep", "30"].map(String::from);
+        assert!(!run_stop_command("h", &cmd).await);
+        // STOP_TIMEOUT, in den Tests 2 s
+        let elapsed = started.elapsed();
+        assert!(
+            elapsed >= STOP_TIMEOUT && elapsed < STOP_TIMEOUT + Duration::from_secs(3),
+            "{elapsed:?}"
+        );
+        let text = logs.text();
+        assert!(
+            text.contains("h: Stoppbefehl nach 2 s abgebrochen")
+                || text.contains("h: stop command aborted after 2 s"),
+            "{text}"
+        );
+    }
+
+    #[test]
+    fn log_dir_that_cannot_be_created_is_an_error() {
+        let dir = log_dir("log-dir-file");
+        std::fs::create_dir_all(&dir).unwrap();
+        // Unterhalb einer Datei lässt sich kein Verzeichnis anlegen
+        let file = dir.join("datei");
+        std::fs::write(&file, "").unwrap();
+        let err = format!(
+            "{:#}",
+            Manager::new(vec![], file.join("logs")).err().unwrap()
+        );
+        assert!(
+            err.contains("Log-Verzeichnis") || err.contains("creating log directory"),
+            "{err}"
+        );
+        assert!(err.contains("datei/logs"), "{err}");
+    }
+
+    #[tokio::test]
+    async fn start_while_stopping_is_a_conflict() {
+        let logs = crate::test_log::capture();
+        let mut cfg = instance("s", free_port(), &["sleep", "30"]);
+        // Ein Stoppbefehl, der nichts beendet: stop wartet und hilft dann mit SIGKILL nach
+        cfg.stop_command = Some(vec!["sleep".into(), "1".into()]);
+        let m = manager("start-while-stopping", vec![cfg]);
+        let pid = m.start("s").await.unwrap().pid.unwrap();
+        let stopping = tokio::spawn({
+            let m = m.clone();
+            async move { m.stop("s").await }
+        });
+        wait_for(&m, "s", State::Stopping).await;
+        assert!(matches!(m.start("s").await, Err(Error::Conflict(_))));
+        let s = stopping.await.unwrap().unwrap();
+        assert_eq!(s.state, State::Stopped);
+        assert!(gone(pid).await);
+        let text = logs.text();
+        assert!(
+            text.contains("s: reagiert nicht auf SIGTERM") || text.contains("s: does not respond"),
+            "{text}"
+        );
+    }
+
+    #[tokio::test]
+    async fn cleanup_after_timeout_does_not_run_twice_while_running() {
+        // Nach dem Zeitlimit startet der Stoppbefehl; bemerkt die Überwachung danach das Ende
+        // des Prozesses, darf sie keinen zweiten danebenstellen
+        let dir = log_dir("timeout-cleanup-once");
+        let marker = dir.join("gestoppt");
+        let mut cfg = instance("t", free_port(), &["sleep", "30"]);
+        cfg.startup_timeout_secs = 0;
+        cfg.stop_command = Some(vec![
+            "sh".into(),
+            "-c".into(),
+            // Unter STOP_TIMEOUT (in den Tests 2 s), aber länger als eine Runde der Überwachung
+            format!("sleep 1.5; echo {{name}} >> {}", marker.display()),
+        ]);
+        let m = Manager::new(vec![cfg], dir).unwrap();
+        m.start("t").await.unwrap();
+        wait_for(&m, "t", State::Failed).await;
+        // Die Überwachung hat das Ende des Prozesses bemerkt
+        let deadline = Instant::now() + Duration::from_secs(5);
+        while status(&m, "t").await.pid.is_some() {
+            assert!(Instant::now() < deadline, "Prozess läuft noch");
+            tokio::time::sleep(Duration::from_millis(50)).await;
+        }
+        wait_for_file(&marker).await;
+        tokio::time::sleep(Duration::from_millis(1500)).await;
+        assert_eq!(std::fs::read_to_string(&marker).unwrap(), "t\n");
+    }
+
+    /// Wie vLLM: antwortet auf /health mit 200; mit `delay` erst nach so vielen Sekunden und
+    /// erst, nachdem es die Anfrage in der Datei `seen` vermerkt hat. SIGTERM ignoriert es.
+    fn health_server(delay: f64, seen: &std::path::Path) -> String {
+        format!(
+            "import http.server, signal, sys, time\n\
+            signal.signal(signal.SIGTERM, signal.SIG_IGN)\n\
+            class H(http.server.BaseHTTPRequestHandler):\n\
+            \x20   def do_GET(self):\n\
+            \x20       open({seen:?}, 'a').write('health\\n')\n\
+            \x20       time.sleep({delay})\n\
+            \x20       self.send_response(200 if self.path == '/health' else 404)\n\
+            \x20       self.end_headers()\n\
+            http.server.HTTPServer(('127.0.0.1', int(sys.argv[1])), H).serve_forever()\n",
+            seen = seen.display().to_string(),
+        )
+    }
+
+    #[tokio::test]
+    async fn stop_during_health_check_does_not_end_as_running() {
+        // Die Antwort auf /health kommt erst, nachdem stop begonnen hat; sie darf die Instanz
+        // nicht mehr auf "running" setzen, sonst endete das Stoppen als Absturz
+        let dir = log_dir("stop-during-health");
+        std::fs::create_dir_all(&dir).unwrap();
+        let seen = dir.join("health");
+        let script = health_server(1.0, &seen);
+        let cfg = instance("h", free_port(), &["python3", "-c", &script, "{port}"]);
+        let m = Manager::new(vec![cfg], dir).unwrap();
+        m.start("h").await.unwrap();
+        wait_for_file(&seen).await;
+        let s = m.stop("h").await.unwrap();
+        assert_eq!((s.state, s.error), (State::Stopped, None));
+    }
+
+    #[tokio::test]
+    async fn restart_after_timeout_is_not_disturbed_by_the_old_monitor() {
+        let dir = log_dir("restart-after-timeout");
+        std::fs::create_dir_all(&dir).unwrap();
+        let first = dir.join("erster-start");
+        let seen = dir.join("health");
+        // Der erste Start hängt, der zweite antwortet auf /health
+        let script = format!(
+            "if [ -e {first} ]; then exec python3 -c \"$0\" \"$1\"; else touch {first}; exec sleep 30; fi",
+            first = first.display()
+        );
+        let server = health_server(0.0, &seen);
+        let mut cfg = instance("r", free_port(), &["sh", "-c", &script, &server, "{port}"]);
+        cfg.startup_timeout_secs = 1;
+        let m = Manager::new(vec![cfg], dir).unwrap();
+        let old = m.start("r").await.unwrap().pid.unwrap();
+        wait_for(&m, "r", State::Failed).await;
+        // Sofort neu starten, bevor die alte Überwachung ihre nächste Runde dreht
+        let new = m.start("r").await.unwrap().pid.unwrap();
+        assert_ne!(old, new);
+        let s = wait_for(&m, "r", State::Running).await;
+        assert_eq!(s.pid, Some(new));
+        assert!(gone(old).await);
+        // Die alte Überwachung hat sich beendet und lässt die neue Instanz in Ruhe
+        tokio::time::sleep(Duration::from_millis(1200)).await;
+        let s = status(&m, "r").await;
+        assert_eq!((s.state, s.pid), (State::Running, Some(new)));
+        assert_eq!(m.stop("r").await.unwrap().state, State::Stopped);
+    }
+
+    #[tokio::test]
+    async fn stop_after_crash_waits_for_the_running_cleanup() {
+        let dir = log_dir("crash-pending-cleanup");
+        let marker = dir.join("gestoppt");
+        let mut cfg = instance("c", free_port(), &["sh", "-c", "exit 3"]);
+        cfg.stop_command = Some(vec![
+            "sh".into(),
+            "-c".into(),
+            format!("sleep 1; echo {{name}} >> {}", marker.display()),
+        ]);
+        let m = Manager::new(vec![cfg], dir).unwrap();
+        m.start("c").await.unwrap();
+        wait_for(&m, "c", State::Failed).await;
+        // Der Stoppbefehl nach dem Absturz läuft noch; stop wartet ihn ab und führt ihn
+        // danach selbst aus, nicht beide gleichzeitig
+        let started = Instant::now();
+        assert_eq!(m.stop("c").await.unwrap().state, State::Stopped);
+        assert!(
+            started.elapsed() >= Duration::from_millis(1500),
+            "{:?}",
+            started.elapsed()
+        );
+        assert_eq!(std::fs::read_to_string(&marker).unwrap(), "c\nc\n");
+    }
+
+    #[tokio::test]
+    async fn stop_without_process_clears_the_failure() {
+        let dir = log_dir("stop-without-process");
+        let marker = dir.join("gestoppt");
+        // Nie gestartet: nichts zu tun, auch kein Stoppbefehl
+        let mut idle = instance("i", free_port(), &["sleep", "30"]);
+        marking_stop_command(&mut idle, &marker);
+        // Start gescheitert, ohne Stoppbefehl: der Fehler verschwindet
+        let plain = instance("p", free_port(), &["/gibt/es/nicht"]);
+        // Start gescheitert, mit Stoppbefehl: er läuft einmal, ohne dass einer nebenher lief
+        let mut cleaned = instance("c", free_port(), &["/gibt/es/nicht"]);
+        marking_stop_command(&mut cleaned, &marker);
+        let m = Manager::new(vec![idle, plain, cleaned], dir).unwrap();
+        let s = m.stop("i").await.unwrap();
+        assert_eq!((s.state, s.error), (State::Stopped, None));
+        assert!(!marker.exists());
+        for name in ["p", "c"] {
+            assert_eq!(m.start(name).await.unwrap().state, State::Failed);
+            let s = m.stop(name).await.unwrap();
+            assert_eq!((s.state, s.error), (State::Stopped, None), "{name}");
+        }
+        assert_eq!(std::fs::read_to_string(&marker).unwrap(), "c\n");
+    }
+
+    #[tokio::test]
+    async fn process_that_leaves_its_group_is_reported_as_not_stoppable() {
+        // Ein Prozess, der in eine andere Prozessgruppe wechselt, entgeht SIGTERM und SIGKILL
+        // an die Gruppe; stop_all gibt nach SIGKILL auf und meldet es
+        let logs = crate::test_log::capture();
+        let dir = log_dir("leaves-group");
+        std::fs::create_dir_all(&dir).unwrap();
+        let moved = dir.join("gewechselt");
+        let script = format!(
+            "import os, time\n\
+            os.setpgid(0, os.getpgid(os.getppid()))\n\
+            open({moved:?}, 'w').write('ja')\n\
+            time.sleep(60)\n",
+            moved = moved.display().to_string(),
+        );
+        let cfg = instance("e", free_port(), &["python3", "-c", &script]);
+        let m = Manager::new(vec![cfg], dir).unwrap();
+        let pid = m.start("e").await.unwrap().pid.unwrap();
+        wait_for_file(&moved).await;
+        m.stop_all().await;
+        let still_running = alive(pid);
+        // SAFETY: Der Prozess gehört diesem Test
+        unsafe { libc::kill(pid as i32, libc::SIGKILL) };
+        assert!(still_running);
+        assert_eq!(status(&m, "e").await.state, State::Stopping);
+        let text = logs.text();
+        assert!(
+            text.contains("e: reagiert nicht auf SIGTERM") || text.contains("e: does not respond"),
+            "{text}"
+        );
+        assert!(
+            text.contains("e lässt sich nicht beenden") || text.contains("e cannot be stopped"),
+            "{text}"
+        );
     }
 
     #[tokio::test]

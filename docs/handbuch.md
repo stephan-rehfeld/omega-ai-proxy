@@ -286,6 +286,11 @@ einem Key:
   ihn schreibt.
 - Fehler kommen immer im Format der OpenAI-API (`{"error": {"message", "type", "code"}}`), auch
   die der Key-Prüfung und die Meldungen zu Kontingenten bei Ollama-Modellen.
+- Was ein Modell versteht und erzeugt (siehe [Modellkatalog](#modellkatalog)), steht in der
+  Liste wie bei OpenRouter unter `architecture`: `{"input_modalities": ["text", "image"],
+  "output_modalities": ["text"]}` (Embedding-Modelle mit `"embeddings"`); der Einsatzzweck als
+  `description`, in der Sprache aus `Accept-Language`, sonst in der der Installation. Beides
+  fehlt, solange es unbekannt ist.
 - Andere Endpunkte gibt es dort nicht (404), weil nicht alle Engines sie anbieten; dafür bleiben
   `/ollama`, `/llamacpp` und `/vllm`.
 
@@ -331,10 +336,12 @@ omega-proxy --as mueller key create laptop --quota 1
   Einladung an die Adresse aus dem Verzeichnis.
 - Gesperrte und deaktivierte Benutzer werden mit ihren Keys abgewiesen (401).
 - Mit `[ldap]` gleicht der Proxy einmal täglich die Konten aus dem Verzeichnis ab: Fehlt eine Person dort,
-  wird ihr Konto deaktiviert — Anmeldung, Sitzungen und Keys scheitern damit. Ein deaktiviertes
-  Konto aktiviert weder die Anmeldung noch der Abgleich zurück; das tut nur ein Administrator
-  (`user activate`). Administratoren und `first_admin` prüft der Abgleich nicht, damit niemand
-  sich selbst aussperrt.
+  wird ihr Konto deaktiviert — Anmeldung, Sitzungen und Keys scheitern damit. Steht sie wieder im
+  Verzeichnis, aktiviert der nächste Abgleich das Konto wieder; ein von Hand deaktiviertes Konto
+  aktiviert nur ein Administrator (`user activate`). Fehlt mehr als die Hälfte der geprüften
+  Konten auf einmal, ändert der Abgleich nichts und meldet einen Fehler im Verzeichnis.
+  Administratoren und `first_admin` prüft der Abgleich nicht, damit niemand sich selbst
+  aussperrt. `omega-proxy --as admin ldap reconcile` gleicht sofort ab.
 - Ein Gruppenkontingent gilt nur, solange der Inhaber des Keys Mitglied ist; danach erhält der
   Key 403.
 
@@ -511,6 +518,37 @@ hält alles im Audit-Log fest.
 - Markieren, Erlaubnis, Kontingente und Keys samt Zweck und Art der Bestätigung stehen im
   Audit-Log, ebenso gescheiterte Bestätigungen. Fehlversuche zählen wie bei der Anmeldung.
 
+## Modellkatalog
+
+Auf der Seite „Modellkatalog“ (Administration) steht für jedes angebotene Modell, was es als
+**Eingabe** versteht (Text, Bild, Video, Audio), was es als **Ausgabe** erzeugt (Text, Embedding,
+Bild, Audio) und wofür es gedacht ist (**Einsatzzweck**, je Sprache ein kurzer Satz bis 120
+Zeichen; fehlt eine Sprache, gilt der Text in der Sprache der Installation). Alle
+Angemeldeten sehen das unter „Endpunkte“ auf der Seite API-Keys: Modalitäten als Icons
+(links Eingabe, rechts Ausgabe), den Einsatzzweck unter dem Namen und Filter wie „Verstehen
+Bilder“ oder „Embeddings“. Clients finden es in `GET /openai-api/v1/models`.
+
+Die Engines schlagen Ein- und Ausgabe vor; der Proxy fragt neue Modelle einmal in der Minute ab,
+„Alle neu erkennen“ fragt alle sofort erneut:
+
+| Engine | Woher | Wann |
+|---|---|---|
+| Ollama | `capabilities` aus `/api/show` (`vision` → Bild, `audio` → Audio, `embedding` → Embedding) | ohne das Modell zu laden |
+| llama.cpp | `modalities` aus `/props?model=…` (`vision`, `audio`) | nur, solange das Modell geladen ist; der Router lädt es für die Frage sonst womöglich |
+| vLLM | Der Agent liest die `config.json` des Modells (`architectures`, `vision_config`, `audio_config`) und erkennt Embedding-Modelle an `--task embed` oder `--runner pooling` | sobald die Datei da ist: im Modellverzeichnis, wenn der Befehl einen Pfad nennt, sonst im Cache von Hugging Face (`HF_HUB_CACHE`, `HF_HOME/hub`, `~/.cache/huggingface/hub`) |
+
+- „Bearbeiten“ öffnet einen Dialog mit Ein- und Ausgabe und einem Feld je Sprache für den
+  Einsatzzweck. Was ein Administrator dort festlegt, gilt statt der Erkennung („von Hand“); ein
+  grüner Punkt zeigt, was die Engine erkannt hat. Stimmt die Auswahl mit der Erkennung überein
+  oder wird sie zurückgesetzt, gilt wieder die Erkennung, und spätere Erkennungen schlagen durch.
+- Ohne Erkennung (älteres Ollama, ein llama.cpp-Modell, das noch nie geladen war, vLLM im
+  Container oder ein älterer Agent) steht das Modell als „unbekannt“ da, bis jemand die
+  Modalitäten von Hand einträgt.
+- Bei vLLM schließt der Proxy aus den Architekturen: Qwen2-/2.5-/3-VL, LLaVA-OneVision,
+  InternVL und ähnliche verstehen auch Video, Whisper nur Audio. Wird eine Instanz mit
+  `--limit-mm-per-prompt` eingeschränkt, sieht er das nicht; dann von Hand anpassen.
+- Änderungen stehen im Audit-Log (`model.info`).
+
 ## Zeitplan
 
 Pins, exklusive Nutzung und Modellzeitfenster liegen in einem gemeinsamen Zeitplan. Jeder
@@ -669,7 +707,7 @@ Administratoren finden beides in der Oberfläche unter „DSGVO“, auf der Komm
 
 Unter `http://server:8000/omega/` (ein Browser auf `/` wird dorthin umgeleitet; Ollama-Clients
 bekommen auf `/` weiter die Ollama-API). Die Seiten folgen den UI-Mockups: Übersicht, API-Keys
-mit Aufzeichnung, Konto, Gruppen und Kontingente, Rechner und Modelle, Zeitplan, Benutzer,
+mit Aufzeichnung, Konto, Gruppen und Kontingente, Rechner und Modelle, Modellkatalog, Zeitplan, Benutzer,
 Audit-Log mit Löschen alter Metadaten und Postausgang, öffentliches Dashboard mit dem Zeitplan
 zum Lesen. Die Navigation richtet sich nach der Rolle.
 
@@ -819,6 +857,8 @@ curl -H "Authorization: Bearer omega-session-…" http://server:8000/omega/api/m
 | `GET, POST /keys`, `DELETE /keys/{id}`, `PUT /keys/{id}/quota` | Keys; ein uncensored Key mit `"uncensored": true`, `"purpose"` und bei Usern und Gruppenleitern `"confirm": {"code": "123456"}` oder `{"id", "credential"}` aus `POST /me/confirm/passkey` |
 | `POST /me/confirm/passkey` | Bestätigung mit Passkey beginnen (Challenge für `confirm`) |
 | `GET /uncensored`, `PUT /uncensored/models {"model", "uncensored"}`, `PUT /uncensored/lecturers/{name} {"uncensored"}` | uncensored Modelle und Erlaubnis für Gruppenleiter (Administratoren) |
+| `GET /models` | angebotene Modelle mit Rechnern, Speicher, `input`, `output` und `purpose` in der Sprache der Anfrage (alle Angemeldeten) |
+| `GET /catalog`, `PUT /catalog {"model", "input", "output", "purposes": {"de": "…", "en": "…"}}`, `POST /catalog/detect` | Modellkatalog: mit Erkennung (`detected`), `manual` und dem Zweck je Sprache (`purposes`); `input` und `output` beide `null` heißt, die Erkennung gilt (Administratoren) |
 | `GET, POST /quotas`, `GET, DELETE /quotas/{id}` | Kontingente; uncensored mit `"uncensored": true, "purpose": "…"` |
 | `GET, POST /schedule`, `PUT, DELETE /schedule/{id}` | Zeitplan (Administratoren; ändern nur eigene Einträge) |
 | `GET, POST /recordings`, `POST /recordings/stop`, `GET /recordings/{id}/download` | Aufzeichnungen (nur Inhaber) |
@@ -826,6 +866,7 @@ curl -H "Authorization: Bearer omega-session-…" http://server:8000/omega/api/m
 | `POST /me/password {"password", "current"}` | eigenes Passwort ändern (`current` ist das bisherige) |
 | `POST /login/register {"username", "email", "password"}`, `POST /login/confirm {"token", "password"}` | lokale Registrierung und ihre Bestätigung per Mail, ohne Anmeldung |
 | `GET /status`, `GET /audit`, `GET /outbox`, `POST /usage/prune` | Betrieb (Administratoren) |
+| `GET /audit?limit=100&offset=0&q=…` | Audit-Log seitenweise, neueste zuerst; `q` sucht in Wer, Vorgang und Details |
 | `GET /usage/daily?days=30` | Anfragen und Token aller Nutzer je Tag, für die Seite Nutzung (Administratoren) |
 | `GET /usage/top?days=30&limit=10` | Top-Nutzer nach Anfragen und Token, für die Seite Nutzung (Administratoren) |
 | `GET /usage/wait?days=30` | Wartezeit in der Warteschlange (Minimum, Maximum, Durchschnitt, Median in ms), gesamt und getrennt nach Laden des Modells und Warten auf andere Anfragen, für die Seite Nutzung (Administratoren) |
@@ -1055,7 +1096,10 @@ Konfiguration ein; ohne Angabe sucht er selbst und schreibt die Quelle beim Star
   llama.cpp mit, deren Lage er nicht kennt; ob danach genug frei ist, prüft er vor dem Laden noch
   einmal beim Agenten und meldet sonst, welcher Karte wie viel fehlt. Läuft die Wartezeit einer
   Anfrage deshalb ab, nennt auch die Antwort an den Client die Karten und den fehlenden Speicher
-  (503), statt nur „ausgelastet“.
+  (503), statt nur „ausgelastet“. Passt das Modell auch auf einen leeren Rechner nie (Bedarf samt
+  `min_free_mb` größer als der Rechner, oder Teil je Karte größer als die Karte), steht das
+  zusätzlich als `model.too_large` im Audit-Log und im Journal: Dann ist meist `memory_mb` in
+  `agent.toml` zu groß angegeben.
 - Ist eine Quelle eingestellt, gilt nur sie; geht sie nicht, meldet der Agent einen Fehler,
   statt still eine andere zu nehmen.
 
@@ -1064,7 +1108,7 @@ Schnittstelle des Agenten (alle mit `Authorization: Bearer <token>`):
 | Endpunkt | Zweck |
 |---|---|
 | `GET /v1/memory` | gesamter und belegter Speicher |
-| `GET /v1/vllm` | Instanzen mit Zustand (`stopped`, `starting`, `running`, `stopping`, `failed`) |
+| `GET /v1/vllm` | Instanzen mit Zustand (`stopped`, `starting`, `running`, `stopping`, `failed`) und, sobald die `config.json` des Modells zu finden ist, `model` (`architectures`, `sub_configs`, `pooling`) für den [Modellkatalog](#modellkatalog) |
 | `POST /v1/vllm/start` `{"name": …}` | Instanz starten; bereit, sobald ihr `/health` antwortet |
 | `POST /v1/vllm/stop` `{"name": …}` | Instanz stoppen; antwortet, wenn der Prozess beendet ist |
 

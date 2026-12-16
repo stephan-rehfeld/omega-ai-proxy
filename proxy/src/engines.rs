@@ -171,6 +171,43 @@ fn array<'a>(v: &'a Value, key: &str) -> impl Iterator<Item = &'a Value> {
     v.get(key).and_then(Value::as_array).into_iter().flatten()
 }
 
+/// Ollama: Metadaten eines Modells (/api/show), ohne es zu laden
+pub async fn ollama_show(http: &reqwest::Client, base: &str, model: &str) -> Result<Value> {
+    let url = format!("{base}/api/show");
+    let resp = http
+        .post(&url)
+        .json(&serde_json::json!({ "model": model }))
+        .timeout(Duration::from_secs(10))
+        .send()
+        .await
+        .with_context(|| format!("POST {url}"))?;
+    if !resp.status().is_success() {
+        bail!("POST {url}: {}", resp.status());
+    }
+    Ok(resp.json().await?)
+}
+
+/// llama-server: /props eines Modells; im Router-Modus über ?model=, sonst die des Servers.
+/// Nur für geladene Modelle fragen, der Router lädt sonst womöglich.
+pub async fn llama_model_props(http: &reqwest::Client, base: &str, model: &str) -> Result<Value> {
+    let url = reqwest::Url::parse_with_params(&format!("{base}/props"), [("model", model)])?;
+    get_json(http, url.as_str(), None).await
+}
+
+/// vLLM: Eckdaten des Modells einer Instanz laut Agent; None bei älteren Agenten oder wenn der
+/// Agent die config.json nicht findet
+pub async fn vllm_model_facts(
+    http: &reqwest::Client,
+    agent: &AgentConfig,
+    name: &str,
+) -> Result<Option<Value>> {
+    Ok(vllm_instances(http, agent)
+        .await?
+        .into_iter()
+        .find(|i| str_field(i, "name") == Some(name))
+        .and_then(|i| i.get("model").cloned()))
+}
+
 /// Status eines Modells im Router-Modus von llama-server: "loaded", "loading", "unloaded"
 fn llama_status(m: &Value) -> &str {
     m.pointer("/status/value")
@@ -930,5 +967,119 @@ mod tests {
             err.contains("nicht laden"),
             "der Client braucht eine brauchbare Meldung: {err}"
         );
+    }
+
+    #[tokio::test]
+    async fn engines_that_are_not_configured_are_refused() {
+        let mut n = node("http://127.0.0.1:9".into());
+        n.agent = None;
+        let http = reqwest::Client::new();
+        for engine in [Engine::Ollama, Engine::LlamaCpp, Engine::Vllm] {
+            let err = load(&http, &n, engine, "m", Duration::from_secs(1))
+                .await
+                .unwrap_err()
+                .to_string();
+            assert!(err.contains("nicht konfiguriert"), "{engine:?}: {err}");
+        }
+    }
+
+    /// Ein llama-server, dessen /models das Modell "m" mit `entry` meldet (ohne `entry` fehlt es)
+    async fn llama_server(entry: Option<Value>) -> NodeConfig {
+        let data = json!({ "data": entry.into_iter().collect::<Vec<_>>() });
+        let app = Router::new()
+            .route(
+                "/models/load",
+                axum::routing::post(|| async { Json(json!({ "success": true })) }),
+            )
+            .route(
+                "/models",
+                get(move || {
+                    let data = data.clone();
+                    async move { Json(data) }
+                }),
+            );
+        let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let addr = listener.local_addr().unwrap();
+        tokio::spawn(async move { axum::serve(listener, app).await.unwrap() });
+        let mut n = node(format!("http://{addr}"));
+        n.llamacpp = Some(EngineConfig {
+            url: format!("http://{addr}"),
+        });
+        n
+    }
+
+    #[tokio::test]
+    async fn llama_server_load_follows_the_reported_status() {
+        let status = |value: &str, failed: bool| {
+            Some(json!({ "id": "m", "status": { "value": value, "failed": failed } }))
+        };
+        let http = reqwest::Client::new();
+        let try_load = |n: NodeConfig, timeout: Duration| {
+            let http = http.clone();
+            async move {
+                load(&http, &n, Engine::LlamaCpp, "m", timeout)
+                    .await
+                    .map_err(|e| e.to_string())
+            }
+        };
+        let long = Duration::from_secs(10);
+        // Alle Fälle gleichzeitig, jeder wartet einmal eine halbe Sekunde
+        let (loaded, missing, failed, odd, slow) = tokio::join!(
+            try_load(llama_server(status("loaded", false)).await, long),
+            try_load(llama_server(None).await, long),
+            try_load(llama_server(status("unloaded", true)).await, long),
+            try_load(llama_server(status("sleeping", false)).await, long),
+            try_load(llama_server(status("loading", false)).await, Duration::ZERO),
+        );
+        assert_eq!(loaded, Ok(()));
+        assert!(missing.unwrap_err().contains("verschwunden"));
+        assert!(failed.unwrap_err().contains("konnte m nicht laden"));
+        assert!(
+            odd.unwrap_err()
+                .contains("unerwarteter Status von m: sleeping")
+        );
+        assert!(slow.unwrap_err().contains("nicht innerhalb von 0 s"));
+    }
+
+    /// Ein Agent, der den Start annimmt und dann `instances` meldet
+    async fn agent_with(instances: Value) -> NodeConfig {
+        let app = Router::new()
+            .route(
+                "/v1/vllm",
+                get(move || {
+                    let instances = instances.clone();
+                    async move { Json(instances) }
+                }),
+            )
+            .route(
+                "/v1/vllm/start",
+                axum::routing::post(|| async { Json(json!({})) }),
+            );
+        let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let addr = listener.local_addr().unwrap();
+        tokio::spawn(async move { axum::serve(listener, app).await.unwrap() });
+        node(format!("http://{addr}"))
+    }
+
+    #[tokio::test]
+    async fn vllm_instance_must_appear_in_a_known_state() {
+        let http = reqwest::Client::new();
+        let timeout = Duration::from_secs(5);
+        let running = agent_with(json!([{ "name": "m", "state": "running" }])).await;
+        load(&http, &running, Engine::Vllm, "m", timeout)
+            .await
+            .unwrap();
+        let gone = agent_with(json!([{ "name": "anderes", "state": "running" }])).await;
+        let err = load(&http, &gone, Engine::Vllm, "m", timeout)
+            .await
+            .unwrap_err()
+            .to_string();
+        assert!(err.contains("verschwunden"), "{err}");
+        let stopping = agent_with(json!([{ "name": "m", "state": "stopping" }])).await;
+        let err = load(&http, &stopping, Engine::Vllm, "m", timeout)
+            .await
+            .unwrap_err()
+            .to_string();
+        assert!(err.contains("im Zustand Some(\"stopping\")"), "{err}");
     }
 }

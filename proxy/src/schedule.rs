@@ -864,6 +864,11 @@ mod tests {
         );
         assert_eq!(days_str(&parse_days("fr,mo").unwrap()), "mo,fr");
         assert!(parse_days("xy").is_err());
+        let backwards = parse_days("fr-mo").unwrap_err().to_string();
+        assert!(
+            backwards.contains("rückwärts") && backwards.contains("fr-mo"),
+            "{backwards}"
+        );
         // Englische Kürzel gelten auch, etwa aus Datenbanken mit übersetzt gespeicherten Tagen
         assert_eq!(parse_days("Mon,Wed").unwrap(), parse_days("mo,mi").unwrap());
         assert_eq!(parse_days("mon-fri").unwrap(), parse_days("mo-fr").unwrap());

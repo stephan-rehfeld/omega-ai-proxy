@@ -1148,4 +1148,83 @@ mod tests {
         let _ = std::fs::remove_file(file);
         assert!(parse(&[]).unwrap().metrics.is_none());
     }
+
+    #[test]
+    fn networks_of_the_other_family_never_match() {
+        let ip = |s: &str| s.parse::<std::net::IpAddr>().unwrap();
+        // IPv6: Präfix über 128 ist ungültig, /0 umfasst alles
+        assert_eq!(net_contains("fd00::/129", ip("fd00::1")), None);
+        assert_eq!(net_contains("::/0", ip("2001:db8::1")), Some(true));
+        assert_eq!(net_contains("0.0.0.0/0", ip("192.168.1.1")), Some(true));
+        // Netz und Adresse verschiedener Familie: kein Treffer, ungültige Länge bleibt ungültig
+        assert_eq!(net_contains("fd00::/8", ip("10.0.0.1")), Some(false));
+        assert_eq!(net_contains("10.0.0.0/8", ip("fd00::1")), Some(false));
+        assert_eq!(net_contains("fd00::/200", ip("10.0.0.1")), None);
+    }
+
+    #[test]
+    fn mail_encryption_names_match_the_config_values() {
+        for (name, enc) in [
+            ("none", MailEncryption::None),
+            ("opportunistic", MailEncryption::Opportunistic),
+            ("starttls", MailEncryption::Starttls),
+            ("tls", MailEncryption::Tls),
+        ] {
+            assert_eq!(enc.as_str(), name);
+            // Der Name ist genau der Wert, den die Konfiguration erwartet
+            let toml = format!("{MAIL}encryption = \"{name}\"\n");
+            assert_eq!(parse(&[&toml]).unwrap().mail.unwrap().encryption(), enc);
+        }
+    }
+
+    #[test]
+    fn broken_settings_are_rejected_with_a_reason() {
+        assert!(error(&["[auth]\nmin_password_length = 0\n"]).contains("mindestens 1"));
+        assert!(
+            error(&["[metrics]\ntoken = \"0123456789abcdef0123\"\ntoken_file = \"/x\"\n"])
+                .contains("beide")
+        );
+        assert!(error(&["[metrics]\ntoken_file = \"/gibt/es/nicht\"\n"]).contains("lesen"));
+        let empty = std::env::temp_dir().join(format!("omega-smtp-{}", rand::random::<u64>()));
+        std::fs::write(&empty, "\n").unwrap();
+        let err = error(&[&format!(
+            "{MAIL}encryption = \"tls\"\nusername = \"p\"\npassword_file = \"{}\"\n",
+            empty.display()
+        )]);
+        let _ = std::fs::remove_file(&empty);
+        assert!(err.contains("leer"), "{err}");
+        // Ohne Rechner, und ein Rechner ohne Speicherangabe und ohne Agent
+        let no_nodes = Config::parse("listen = \"127.0.0.1:8000\"\nnodes = []\n").unwrap_err();
+        assert!(format!("{no_nodes:#}").contains("[[nodes]]"));
+        let bare = Config::parse("listen = \"127.0.0.1:8000\"\n[[nodes]]\nname = \"n\"\n");
+        assert!(format!("{:#}", bare.unwrap_err()).contains("memory_total_mb oder agent"));
+    }
+
+    #[test]
+    fn ldap_settings_are_checked() {
+        assert!(parse(&[LDAP]).is_ok());
+        assert!(error(&[&format!("{LDAP}user_filter = \"(uid=x)\"\n")]).contains("{username}"));
+        assert!(error(&[&format!("{LDAP}bind_dn = \"cn=proxy\"\n")]).contains("gemeinsam"));
+        assert!(
+            parse(&[&format!(
+                "{LDAP}bind_dn = \"cn=proxy\"\nbind_password = \"x\"\n"
+            )])
+            .is_ok()
+        );
+        assert!(error(&[&format!("{LDAP}search_attributes = []\n")]).contains("leer"));
+    }
+
+    #[test]
+    fn config_file_is_read_from_disk() {
+        let missing = Config::load(Path::new("/gibt/es/nicht/config.toml")).unwrap_err();
+        assert!(format!("{missing:#}").contains("lesen"), "{missing:#}");
+        // Mit deutscher Sprache, damit die Sprache der Installation in den Tests deutsch bleibt
+        let file =
+            std::env::temp_dir().join(format!("omega-config-{}.toml", rand::random::<u64>()));
+        std::fs::write(&file, format!("language = \"de\"\n{NODE}")).unwrap();
+        let config = Config::load(&file).unwrap();
+        let _ = std::fs::remove_file(&file);
+        assert_eq!(config.nodes.len(), 1);
+        assert_eq!(config.install_language(), crate::i18n::Lang::DE);
+    }
 }

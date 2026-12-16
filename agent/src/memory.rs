@@ -61,7 +61,7 @@ fn select(found: Vec<Gpu>, wanted: Option<&[u32]>) -> Result<Vec<Gpu>> {
             "Karten {missing:?} nicht gefunden; vorhanden: {}",
             "cards {missing:?} not found; present: {}",
             if present.is_empty() {
-                "keine".to_string()
+                crate::l!("keine", "none")
             } else {
                 present.join(", ")
             }
@@ -614,5 +614,87 @@ Pages purgeable:                                2474.
             assert_eq!(c.source, source);
         }
         assert!(toml::from_str::<C>("source = \"intel\"").is_err());
+    }
+
+    #[test]
+    fn nvidia_smi_line_with_too_few_fields_is_an_error() {
+        let err = format!("{:#}", parse_nvidia_smi("0, 24576\n").unwrap_err());
+        assert!(err.contains("0, 24576"), "{err}");
+        // Auch wenn andere Zeilen stimmen: lieber gar nichts als eine falsche Summe
+        assert!(parse_nvidia_smi("0, RTX, 24576, 0\n1\n").is_err());
+    }
+
+    #[test]
+    fn selection_without_any_card_says_so() {
+        let err = format!("{:#}", select(Vec::new(), Some(&[0])).unwrap_err());
+        assert!(err.contains("[0]"), "{err}");
+        assert!(err.contains("keine") || err.contains("none"), "{err}");
+    }
+
+    #[test]
+    fn apu_skipped_by_the_search_is_logged() {
+        let logs = crate::test_log::capture();
+        let root = drm(&[("card1", Some((512, 100)))]);
+        assert!(amdgpu(&root, MIN_DISCRETE_MB, None).is_err());
+        let _ = std::fs::remove_dir_all(root);
+        let text = logs.text();
+        assert!(
+            text.contains("Radeon RX 7900 XTX: nur 512 MB")
+                || text.contains("Radeon RX 7900 XTX: only 512 MB"),
+            "{text}"
+        );
+    }
+
+    #[tokio::test]
+    async fn command_returns_stdout_or_stderr_as_error() {
+        assert_eq!(
+            command("sh", &["-c", "echo 42"]).await.unwrap().trim(),
+            "42"
+        );
+        let err = format!(
+            "{:#}",
+            command("sh", &["-c", "echo kaputt >&2; exit 1"])
+                .await
+                .unwrap_err()
+        );
+        assert_eq!(err, "sh: kaputt");
+        let err = format!("{:#}", command("/gibt/es/nicht", &[]).await.unwrap_err());
+        assert!(err.contains("/gibt/es/nicht"), "{err}");
+    }
+
+    #[tokio::test]
+    async fn amd_source_reads_the_drm_directory() {
+        match read(Source::Amd, None).await {
+            Ok(m) => assert_eq!(m.source, "amdgpu"),
+            // Ohne amdgpu-Treiber (etwa auf dem Mac) nennt der Fehler, was fehlt
+            Err(e) => {
+                let err = format!("{e:#}");
+                assert!(err.contains(DRM) || err.contains("amdgpu"), "{err}");
+            }
+        }
+    }
+
+    /// Die echte Quelle des Rechners, auf dem der Test läuft
+    #[cfg(target_os = "macos")]
+    #[tokio::test]
+    async fn macos_reads_this_mac() {
+        let m = read(Source::Macos, None).await.unwrap();
+        assert_eq!(m.source, "macos");
+        assert!(m.total_mb > 0 && m.used_mb <= m.total_mb, "{m:?}");
+        assert!(m.free_mb.is_some_and(|f| f <= m.total_mb), "{m:?}");
+        assert!(m.gpus.is_empty());
+    }
+
+    #[tokio::test]
+    async fn meminfo_reads_proc_meminfo() {
+        let m = read(Source::Meminfo, None).await;
+        if cfg!(target_os = "linux") {
+            let m = m.unwrap();
+            assert_eq!(m.source, "meminfo");
+            assert!(m.total_mb > 0 && m.used_mb <= m.total_mb, "{m:?}");
+        } else {
+            let err = format!("{:#}", m.unwrap_err());
+            assert!(err.contains("/proc/meminfo"), "{err}");
+        }
     }
 }

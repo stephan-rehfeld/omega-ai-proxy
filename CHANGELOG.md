@@ -3,6 +3,85 @@
 Every release has a section `## X.Y.Z`; `tools/release.sh` and the release workflow take the
 release notes from it. English first, German below.
 
+## 1.3.1
+
+### English
+
+- New administration page "Model catalog": for every model, what it understands as input (text,
+  image, video, audio), what it produces (text, embedding, image, audio) and a short purpose per
+  language, edited in a dialog. The engines suggest the modalities (Ollama via `/api/show`,
+  llama.cpp via `/props` while the model is loaded, vLLM via the agent, which reads the model's
+  `config.json`); administrators can override them. The model list under "Endpoints" on the API
+  keys page shows them as icons with the purpose and can be filtered; `/openai-api/v1/models`
+  returns them as `architecture` and `description`. Update the agent too, otherwise vLLM models
+  stay "unknown" until set by hand.
+- `omega-proxy ldap reconcile` compares the accounts with the directory right away instead of
+  waiting for the daily run.
+- The handbook now describes correctly that the comparison reactivates accounts it deactivated
+  itself once the person is back in the directory.
+- `omega-proxy init` asks for the port of the LDAP server (key `ldap_port`; empty: 389 or 636).
+- `omega-agent init`: corrected German wording of the firewall hint.
+- `omega-proxy init` and `omega-agent init`: `--set replace=yes` applies to every existing file,
+  not only the first; a second run no longer stops halfway with some files replaced.
+- With an IP address in `ui.public_url` (such as `http://127.0.0.1:8000`) and without passkeys
+  the proxy starts again; `omega-proxy init` offers passkeys without HTTPS only for `localhost`,
+  since passkeys need a host name.
+- English installations: `omega-proxy engines` and the error about too little memory on the cards
+  of a vLLM instance no longer contain German text, nor does the agent's message about
+  missing cards.
+- `tools/coverage.sh` measures the test coverage of unit and system tests; new system tests for
+  the directory (LDAP), mail, both setup wizards, sign-in with passkeys, the forwarding rules and
+  the English output, plus many unit tests.
+- If a request is rejected after its waiting time because the model never fits, not even on an
+  empty machine (its memory plus `min_free_mb` exceeds the machine, or its share per card exceeds
+  one of the cards of a vLLM instance), the proxy writes `model.too_large` to the audit log and a
+  warning to its journal. Previously only the client saw the error, often not even that when a
+  reverse proxy gave up earlier.
+- Long lists in the web interface are split into pages you can click through (50 entries per
+  page): users, all keys, own keys, recordings, sessions, groups, quotas, group members, usage per
+  person, schedule entries, lecturers on the Uncensored page and the mail outbox. The audit log
+  is now paged by the server (100 entries per page) and its search covers the whole log instead
+  of only the last 1000 entries; `GET /audit` accepts `offset` and `q` for this.
+
+### Deutsch
+
+- Neue Seite „Modellkatalog“ in der Administration: je Modell, was es als Eingabe versteht (Text,
+  Bild, Video, Audio), was es erzeugt (Text, Embedding, Bild, Audio) und ein kurzer Einsatzzweck
+  je Sprache, bearbeitet in einem Dialog. Die Engines schlagen die Modalitäten vor (Ollama über
+  `/api/show`, llama.cpp über `/props`, solange das Modell geladen ist, vLLM über den Agenten, der
+  die `config.json` des Modells liest); Administratoren können sie überschreiben. Die Modellliste
+  unter „Endpunkte“ auf der Seite API-Keys zeigt sie als Icons mit dem Einsatzzweck und lässt sich
+  filtern; `/openai-api/v1/models` liefert sie als `architecture` und `description`. Den Agenten
+  mit aktualisieren, sonst bleiben vLLM-Modelle „unbekannt“, bis sie jemand von Hand einträgt.
+- `omega-proxy ldap reconcile` gleicht die Konten sofort mit dem Verzeichnis ab, statt auf den
+  täglichen Lauf zu warten.
+- Das Handbuch beschreibt jetzt richtig, dass der Abgleich Konten wieder aktiviert, die er selbst
+  deaktiviert hat, sobald die Person wieder im Verzeichnis steht.
+- `omega-proxy init` fragt nach dem Port des LDAP-Servers (Schlüssel `ldap_port`; leer: 389 bzw. 636).
+- `omega-agent init`: Hinweis zur Firewall sprachlich korrigiert.
+- `omega-proxy init` und `omega-agent init`: `--set ersetzen=j` gilt für jede vorhandene Datei,
+  nicht nur die erste; ein zweiter Lauf bricht nicht mehr mit halb ersetzten Dateien ab.
+- Mit einer IP-Adresse in `ui.public_url` (etwa `http://127.0.0.1:8000`) und ohne Passkeys startet
+  der Proxy wieder; `omega-proxy init` bietet Passkeys ohne HTTPS nur für `localhost` an, denn
+  Passkeys brauchen einen Rechnernamen.
+- Englische Installationen: `omega-proxy engines` und die Meldung über zu wenig Speicher auf den
+  Karten einer vLLM-Instanz enthalten keinen deutschen Text mehr, ebenso die Meldung des Agenten
+  über fehlende Karten.
+- `tools/coverage.sh` misst die Testabdeckung von Unit- und Systemtests; neue Systemtests für
+  Verzeichnis (LDAP), Mail, beide Einrichtungsassistenten, Anmeldung mit Passkeys, die Regeln beim
+  Weiterleiten und die englischen Ausgaben, dazu viele Unit-Tests.
+- Wird eine Anfrage nach ihrer Wartezeit abgelehnt, weil das Modell nie passt, auch nicht auf einen
+  leeren Rechner (sein Speicher samt `min_free_mb` übersteigt den Rechner, oder sein Teil je Karte
+  eine Karte einer vLLM-Instanz), schreibt der Proxy `model.too_large` ins Audit-Log und eine
+  Warnung ins Journal. Bisher sah nur der Client den Fehler, oft nicht einmal der, wenn ein
+  Reverse-Proxy vorher aufgab.
+- Lange Listen in der Oberfläche erscheinen seitenweise zum Durchblättern (50 Einträge je Seite):
+  Benutzer, alle Keys, eigene Keys, Aufzeichnungen, Sitzungen, Gruppen, Kontingente,
+  Gruppenmitglieder, Nutzung je Person, Einträge im Zeitplan, Lehrkräfte auf der Seite Uncensored
+  und der Postausgang. Das Audit-Log blättert der Server (100 Einträge je Seite), und die Suche
+  geht über das ganze Log statt nur über die letzten 1000 Einträge; dafür kennt `GET /audit` die
+  Parameter `offset` und `q`.
+
 ## 1.3.0
 
 First public release.

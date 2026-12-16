@@ -651,6 +651,119 @@ mod tests {
         );
     }
 
+    fn config(server: &str, from: &str, encryption: MailEncryption) -> MailConfig {
+        MailConfig {
+            smtp_server: server.into(),
+            smtp_port: Some(1),
+            from: from.into(),
+            templates: "mail".into(),
+            encryption: Some(encryption),
+            starttls: None,
+            username: None,
+            password: None,
+            password_file: None,
+        }
+    }
+
+    #[test]
+    fn sender_rejects_bad_settings() {
+        let err = Sender::new(&config("127.0.0.1", "keine adresse", MailEncryption::None))
+            .err()
+            .unwrap();
+        assert!(format!("{err:#}").contains("keine adresse"), "{err:#}");
+    }
+
+    #[tokio::test]
+    async fn invalid_recipient_is_an_error_before_sending() {
+        let sender = Sender::new(&config(
+            "127.0.0.1",
+            "noreply@example.org",
+            MailEncryption::None,
+        ))
+        .unwrap();
+        let err = sender.send("kein empfänger", "Betreff", "Text").await;
+        assert!(format!("{:#}", err.unwrap_err()).contains("kein empfänger"));
+    }
+
+    #[tokio::test]
+    async fn expired_links_are_dropped_and_failures_retried_later() {
+        let db = Db::open(":memory:").unwrap();
+        let vars = [("username", "anna"), ("link", "x"), ("minutes", "15")];
+        db.notify(
+            Some("alt@example.org"),
+            Lang::DE,
+            Template::MagicLink,
+            &vars,
+            Some(now() - 1),
+        )
+        .unwrap();
+        db.notify(
+            Some("neu@example.org"),
+            Lang::DE,
+            Template::MagicLink,
+            &vars,
+            Some(now() + 600),
+        )
+        .unwrap();
+        // Port 1: niemand nimmt an
+        let sender = Sender::new(&config(
+            "127.0.0.1",
+            "noreply@example.org",
+            MailEncryption::None,
+        ))
+        .unwrap();
+        deliver(&db, &sender).await.unwrap();
+        let rows: Vec<(String, i64, Option<String>, String)> = db
+            .conn()
+            .prepare("SELECT to_addr, attempts, error, body FROM outbox ORDER BY id")
+            .unwrap()
+            .query_map([], |r| Ok((r.get(0)?, r.get(1)?, r.get(2)?, r.get(3)?)))
+            .unwrap()
+            .collect::<Result<_, _>>()
+            .unwrap();
+        assert_eq!(rows[0].1, MAX_ATTEMPTS);
+        assert_eq!(
+            rows[0].2.as_deref(),
+            Some("abgelaufen, nicht mehr versandt")
+        );
+        assert_eq!(rows[0].3, "", "Text des Links gelöscht");
+        assert_eq!(rows[1].1, 1, "ein Versuch");
+        assert!(rows[1].2.is_some(), "mit Fehler");
+        // Der nächste Versuch kommt erst später
+        deliver(&db, &sender).await.unwrap();
+        let attempts: i64 = db
+            .conn()
+            .query_row(
+                "SELECT attempts FROM outbox WHERE to_addr = 'neu@example.org'",
+                [],
+                |r| r.get(0),
+            )
+            .unwrap();
+        assert_eq!(attempts, 1);
+    }
+
+    #[test]
+    fn templates_without_directory_and_unreadable_ones() {
+        let t = Templates::new(None, "https://proxy.example.org");
+        assert!(t.install().unwrap().is_empty());
+        let (subject, _) = t.render(Template::GroupAdded, Lang::DE, &[("group", "KI")]);
+        assert_eq!(subject, "Du bist jetzt in der Gruppe KI");
+        // Eine Vorlage, die ein Verzeichnis ist, lässt sich nicht lesen: Standardtext
+        let dir = std::env::temp_dir().join(format!("omega-mail-{}", rand::random::<u64>()));
+        std::fs::create_dir_all(dir.join("de").join("group-added.txt")).unwrap();
+        let t = Templates::new(Some(dir.clone()), "https://proxy.example.org");
+        let (subject, _) = t.render(Template::GroupAdded, Lang::DE, &[("group", "KI")]);
+        assert_eq!(subject, "Du bist jetzt in der Gruppe KI");
+        // Liegt eine Datei, wo ein Verzeichnis hin soll, scheitert das Anlegen
+        let file = dir.join("datei");
+        std::fs::write(&file, "").unwrap();
+        let err = Templates::new(Some(file), "https://proxy.example.org")
+            .install()
+            .unwrap_err();
+        assert!(format!("{err:#}").contains("datei"), "{err:#}");
+        let _ = std::fs::remove_dir_all(dir);
+    }
+
     #[test]
     fn notify_needs_an_address() {
         let db = Db::open(":memory:").unwrap();

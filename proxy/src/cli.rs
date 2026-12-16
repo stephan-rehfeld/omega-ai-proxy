@@ -782,7 +782,7 @@ pub async fn engines(config: Config, db: Arc<Db>, actor: &Actor) -> Result<()> {
     Ok(())
 }
 
-pub async fn ldap(config: &Config, actor: &Actor, cmd: LdapCommand) -> Result<()> {
+pub async fn ldap(config: &Config, db: &Db, actor: &Actor, cmd: LdapCommand) -> Result<()> {
     actor.require(Role::Admin)?;
     let cfg = config.ldap.clone().with_context(|| {
         crate::l!(
@@ -843,6 +843,18 @@ pub async fn ldap(config: &Config, actor: &Actor, cmd: LdapCommand) -> Result<()
                     )
                 ),
             }
+        }
+        LdapCommand::Reconcile => {
+            let r = dir.reconcile(db).await?;
+            println!(
+                "{}",
+                l!(
+                    "{} Konten deaktiviert, {} wieder aktiviert",
+                    "{} accounts deactivated, {} reactivated",
+                    r.deactivated,
+                    r.reactivated
+                )
+            );
         }
     }
     Ok(())

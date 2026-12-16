@@ -21,13 +21,18 @@ import time
 import urllib.error
 import urllib.request
 
+sys.path.insert(0, os.path.dirname(os.path.abspath(__file__)))
+from passkey import SoftPasskey  # noqa: E402
+
 # Die Tests prüfen deutsche Meldungen; die Kommandozeile spricht die Sprache des Systems
 os.environ["LC_ALL"] = "de_DE.UTF-8"
 P = os.environ.get("OMEGA_URL", "http://127.0.0.1:8000")
 CONFIG = os.environ.get("OMEGA_CONFIG", "proxy.toml")
-BIN = os.environ.get("OMEGA_BIN", "../../target/debug/omega-proxy")
+BIN = os.environ.get("OMEGA_BIN", os.environ.get("OMEGA_BIN_DIR", "../../target/debug") + "/omega-proxy")
 API = P + "/omega/api"
 UNC = os.environ.get("OMEGA_UNCENSORED_MODEL", "smollm2:135m")
+# Herkunft für Passkeys: ui.public_url des Proxys
+PUBLIC_URL = os.environ.get("OMEGA_PUBLIC_URL", "http://localhost:8000")
 NORMAL = os.environ.get("OMEGA_NORMAL_MODEL", "qwen3:0.6b")
 PURPOSE = "Red Team im abgesprochenen Penetrationstest des Praktikums IT-Sicherheit"
 
@@ -197,6 +202,21 @@ def main():
           "Mail mit Hinweis und Zweck des Kontingents")
     _, keys = student.call("GET", "/keys")
     check([k["uncensored"] for k in keys if k["name"] == "pentest"] == [True], "Key in der Liste als uncensored")
+    # Bestätigung mit Passkey (Software-Authenticator aus passkey.py)
+    passkey = SoftPasskey(PUBLIC_URL)
+    st, reg = student.call("POST", "/me/passkeys/start", {"name": "Laptop"})
+    st, _ = student.call("POST", "/me/passkeys/finish", {"id": reg["id"], "credential": passkey.create(reg["options"])})
+    check(st == 204, "Student richtet einen Passkey ein")
+    st, c = student.call("POST", "/me/confirm/passkey")
+    st, _ = student.call("POST", "/keys", {**key, "name": "pk", "confirm": {
+        "id": c["id"], "credential": passkey.get(c["options"], tamper=True)}})
+    check(st == 400, "verfälschte Bestätigung mit Passkey abgelehnt")
+    st, c = student.call("POST", "/me/confirm/passkey")
+    st, k = student.call("POST", "/keys", {**key, "name": "pk", "confirm": {
+        "id": c["id"], "credential": passkey.get(c["options"])}})
+    check(st == 201, f"mit Passkey bestätigt: {st}")
+    st, _ = student.call("POST", "/keys", {**key, "name": "pk2", "confirm": {"etwas": "anderes"}})
+    check(st == 400, "Bestätigung in unbekannter Form abgelehnt")
 
     print("== Anfragen")
     check(tags(student_unc) == [UNC], f"uncensored Key sieht nur {UNC}: {tags(student_unc)}")

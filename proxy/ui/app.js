@@ -82,7 +82,7 @@ function labels(prefix, keys) {
 // ---------- Werkzeuge ----------
 
 const app = document.getElementById('app');
-const state = { me: null, flash: null };
+const state = { me: null, flash: null, pages: {} };
 
 // Darstellung: dunkel ist der Standard, hell wählt jeder in Konto & Sicherheit. Gespeichert ist
 // die Wahl am Benutzer; localStorage merkt sie nur, damit die Seite beim Laden nicht erst dunkel
@@ -135,6 +135,16 @@ const ICONS = {
   usage: ['path M1.5 14.5h13M4 14.5V9M8 14.5V4M12 14.5V11'],
   uncensored: ['path M8 1.8 14.6 13.6H1.4z', 'path M8 6.2v3.6M8 11.7h.01'],
   apps: ['path M5 4.5 1.5 8 5 11.5M11 4.5 14.5 8 11 11.5M9.5 2.5l-3 11'],
+  catalog: ['path M2 2.5h5.5L14 9l-5 5-6.5-6.5z', 'path M5.2 5.7h.01'],
+  refresh: ['path M13.5 8a5.5 5.5 0 1 1-1.6-3.9M13.5 2v3.5H10'],
+  info: ['circle 8 8 6.5', 'path M8 7.2v4M8 4.8h.01'],
+  arrow: ['path M2.5 8h11M9.5 4l4 4-4 4'],
+  // Modalitäten: Text, Bild, Video, Audio, Embedding
+  'm.text': ['path M3 3.5h10M8 3.5v9.5M6 13h4'],
+  'm.image': ['rect 2 3 12 10', 'circle 5.5 6.5 1.2', 'path M2.5 12 6 8.5l2.5 2.5 2-2 3 3'],
+  'm.video': ['rect 1.5 4 9 8', 'path M10.5 7 14.5 5v6l-4-2'],
+  'm.audio': ['path M2 8h.5M4.5 5.5v5M7 3v10M9.5 5v6M12 6.5v3M14 8h.01'],
+  'm.embedding': ['path M5 2.5H3v11h2M11 2.5h2v11h-2', 'path M6.25 8h.01M8 8h.01M9.75 8h.01'],
 };
 
 function icon(name, size = 16) {
@@ -192,6 +202,94 @@ const uncensoredInfo = () => (state.me && state.me.uncensored) || { sees: false,
 const uncensoredModel = (id) => uncensoredInfo().models.includes(id);
 /** Das dunkelrote Label hinter allem, was uncensored ist */
 const uncTag = (on) => (on ? [' ', h('span', { class: 'chip uncensored', title: t('unc.tag_title') }, t('unc.tag'))] : null);
+
+// Was ein Modell als Eingabe versteht und was es erzeugt, in fester Reihenfolge; die Namen
+// stehen in der Sprachdatei unter mod.<Modalität>
+const INPUTS = ['text', 'image', 'video', 'audio'];
+const OUTPUTS = ['text', 'embedding', 'image', 'audio'];
+const modName = (m) => t('mod.' + m);
+
+/** Icon einer Modalität; `on` false zeigt, was das Modell nicht kann */
+function modIcon(m, on = true) {
+  return h('span', { class: on ? 'mod' : 'mod off', title: modName(m), 'aria-hidden': 'true' }, icon('m.' + m, 14));
+}
+
+/** Eingabe → Ausgabe als Icons, nur was das Modell kann; „?“, solange es unbekannt ist */
+function modalityIcons(m) {
+  const known = m.input && m.input.length > 0;
+  const label = known
+    ? t('mod.summary', { input: m.input.map(modName).join(', '), output: m.output.map(modName).join(', ') })
+    : t('mod.unknown');
+  const unknown = () => h('span', { class: 'mod unknown', 'aria-hidden': 'true' }, '?');
+  return h('span', { class: 'mio', title: label },
+    h('span', { class: 'sr-only' }, label),
+    known ? m.input.map((x) => modIcon(x)) : unknown(),
+    h('span', { class: 'mio-arrow', 'aria-hidden': 'true' }, icon('arrow', 14)),
+    known ? m.output.map((x) => modIcon(x)) : unknown());
+}
+
+// Filter der Modellliste unter „Endpunkte“: Kürzel und ob ein Modell passt
+const MODEL_FILTERS = [
+  ['all', () => true],
+  ['text', (m) => m.output.includes('text')],
+  ['image', (m) => m.input.includes('image')],
+  ['audio', (m) => m.input.includes('audio')],
+  ['video', (m) => m.input.includes('video')],
+  ['embedding', (m) => m.output.includes('embedding')],
+];
+
+// ---------- Seiten ----------
+
+// Lange Listen erscheinen seitenweise. Die Seite merkt sich state.pages je Liste, so bleibt sie
+// nach einer Aktion erhalten, die die ganze Seite neu aufbaut.
+const PAGE_SIZE = 50;
+
+/** Blätterleiste: Zurück, Beschriftung, Weiter. `turn(-1 | 1)` blättert. */
+function pagerBar(nav, prev, next, label, turn) {
+  nav.replaceChildren(
+    h('button', { class: 'btn small', type: 'button', disabled: !prev, onclick: () => turn(-1) }, '‹ ' + t('pager.prev')),
+    h('span', { class: 'muted', 'aria-live': 'polite' }, label),
+    h('button', { class: 'btn small', type: 'button', disabled: !next, onclick: () => turn(1) }, t('pager.next') + ' ›'));
+}
+
+/** Nach dem Blättern den Anfang der Liste zeigen, wenn er oben aus dem Bild ist */
+function scrollToList(nav) {
+  const card = nav.closest('.card') || nav;
+  if (card.getBoundingClientRect().top < 0) card.scrollIntoView({ block: 'start' });
+}
+
+/** Seiten für eine Liste im Browser. `key` benennt die Liste, `draw(teil)` zeigt die Einträge
+ *  einer Seite. set(liste, vonVorn) gibt die (gefilterten) Einträge; mit vonVorn beginnt sie
+ *  wieder auf der ersten Seite, sonst gilt die gemerkte, höchstens die letzte. */
+function pager(key, draw, size = PAGE_SIZE) {
+  const nav = h('nav', { class: 'pager', 'aria-label': t('pager.label') });
+  let items = [];
+  function show(scroll) {
+    const pages = Math.max(1, Math.ceil(items.length / size));
+    const page = Math.min(Math.max(state.pages[key] || 0, 0), pages - 1);
+    state.pages[key] = page;
+    draw(items.slice(page * size, (page + 1) * size));
+    nav.hidden = pages < 2;
+    pagerBar(nav, page > 0, page < pages - 1, t('pager.page', { page: num(page + 1), pages: num(pages) }),
+      (d) => { state.pages[key] = page + d; show(true); });
+    if (scroll) scrollToList(nav);
+  }
+  return { nav, set(list, fromStart) { items = list; if (fromStart) state.pages[key] = 0; show(false); } };
+}
+
+/** Tabellenkörper mit Seiten für eine feste Liste: [tbody, Blätterleiste] */
+function pagedRows(key, items, row, size) {
+  const body = h('tbody', {});
+  const p = pager(key, (part) => body.replaceChildren(...part.map(row)), size);
+  p.set(items);
+  return [body, p.nav];
+}
+
+/** Tabelle in table-wrap mit Kopfzeile und Seiten darunter */
+function pagedTable(key, items, headRow, row, size) {
+  const [body, nav] = pagedRows(key, items, row, size);
+  return [h('div', { class: 'table-wrap' }, h('table', {}, h('thead', {}, headRow), body)), nav];
+}
 
 // ---------- Verbindung zur API ----------
 
@@ -432,6 +530,7 @@ const PAGES = {
   group: { render: groupPage, parent: 'groups', role: 'lecturer' },
   quota: { render: quotaPage, parent: 'groups' },
   status: page('status', { icon: 'status', render: statusPage, section: 'admin', role: 'admin' }),
+  catalog: page('catalog', { icon: 'catalog', render: catalogPage, section: 'admin', role: 'admin' }),
   uncensored: page('uncensored', { icon: 'uncensored', render: uncensoredPage, section: 'admin', role: 'admin' }),
   schedule: page('schedule', { icon: 'schedule', render: schedulePage, section: 'admin', role: 'admin' }),
   users: page('users', { icon: 'users', render: usersPage, section: 'admin', role: 'admin' }),
@@ -1060,12 +1159,12 @@ async function overview() {
   if (me.managed) {
     parts.push(h('section', { class: 'card' },
       h('div', { class: 'card-head' }, h('h2', {}, t('overview.my_quotas')), h('a', { href: '#/groups' }, t('page.groups'))),
-      ownQuotas.length ? h('div', { class: 'table-wrap' }, h('table', {},
-        h('thead', {}, h('tr', {}, h('th', {}, t('col.quota')), h('th', {}, t('col.assigned')), h('th', {}, t('col.person')), h('th', { class: 'num' }, t('usage.tokens_today')), h('th', { class: 'num' }, t('usage.requests_today')), h('th', { class: 'num' }, t('usage.tokens_total')))),
-        h('tbody', {}, ownQuotas.flatMap((q) => (q.usage.length ? q.usage : [{ user: null, usage: null }]).map((p) => h('tr', {},
+      ownQuotas.length ? pagedTable('overview.quotas', ownQuotas.flatMap((q) => (q.usage.length ? q.usage : [{ user: null, usage: null }]).map((p) => [q, p])),
+        h('tr', {}, h('th', {}, t('col.quota')), h('th', {}, t('col.assigned')), h('th', {}, t('col.person')), h('th', { class: 'num' }, t('usage.tokens_today')), h('th', { class: 'num' }, t('usage.requests_today')), h('th', { class: 'num' }, t('usage.tokens_total'))),
+        ([q, p]) => h('tr', {},
           h('td', {}, h('a', { href: '#/quota/' + q.id }, q.name), uncTag(q.uncensored)), h('td', {}, q.target || '–'), h('td', { class: 'mono' }, personLabel(p)),
           h('td', { class: 'num' }, p.usage ? tokens(tok(p.usage.day)) : '–'), h('td', { class: 'num' }, p.usage ? num(p.usage.day.requests) : '–'),
-          h('td', { class: 'num' }, p.usage ? tokens(tok(p.usage.total)) : '–')))))))
+          h('td', { class: 'num' }, p.usage ? tokens(tok(p.usage.total)) : '–')))
         : h('p', { class: 'empty' }, t('overview.no_quotas'))));
   }
   if (me.system) {
@@ -1085,12 +1184,12 @@ async function overview() {
 function keysTableCard(keys, compact) {
   return h('section', { class: 'card grow' },
     h('div', { class: 'card-head' }, h('h2', {}, t('keys.title')), compact ? h('a', { href: '#/keys' }, t('keys.manage_all')) : null),
-    keys.length ? h('div', { class: 'table-wrap' }, h('table', {},
-      h('thead', {}, h('tr', {}, h('th', {}, t('col.key')), h('th', {}, t('col.quota')), h('th', { class: 'num' }, t('usage.tokens_today')), h('th', { class: 'num' }, t('usage.requests_today')), h('th', { class: 'num' }, t('usage.tokens_total')), h('th', {}, t('col.status')))),
-      h('tbody', {}, keys.map((k) => h('tr', { class: k.revoked ? 'dim' : null },
+    keys.length ? pagedTable('overview.keys', keys,
+      h('tr', {}, h('th', {}, t('col.key')), h('th', {}, t('col.quota')), h('th', { class: 'num' }, t('usage.tokens_today')), h('th', { class: 'num' }, t('usage.requests_today')), h('th', { class: 'num' }, t('usage.tokens_total')), h('th', {}, t('col.status'))),
+      (k) => h('tr', { class: k.revoked ? 'dim' : null },
         h('td', { class: 'mono' }, k.name, uncTag(k.uncensored)), h('td', {}, quotaLabel(k)),
         h('td', { class: 'num' }, tokens(tok(k.usage.day))), h('td', { class: 'num' }, num(k.usage.day.requests)),
-        h('td', { class: 'num' }, tokens(tok(k.usage.total))), h('td', {}, keyState(k)))))))
+        h('td', { class: 'num' }, tokens(tok(k.usage.total))), h('td', {}, keyState(k))))
       : h('p', { class: 'empty' }, t('keys.none')));
 }
 
@@ -1481,9 +1580,13 @@ function keysManageCard(title, keys, own) {
   const hide = h('input', { type: 'checkbox', id: 'hide-revoked', checked: state.hideRevoked ?? true });
   const revoked = keys.filter((k) => k.revoked).length;
   const body = h('tbody', {});
-  function update() {
+  const pages = pager('keys.own', (part) => body.replaceChildren(...part.map(row)));
+  function update(fromStart) {
     state.hideRevoked = hide.checked;
-    body.replaceChildren(...keys.filter((k) => !hide.checked || !k.revoked).map((k) => h('tr', { class: k.revoked ? 'dim' : null },
+    pages.set(keys.filter((k) => !hide.checked || !k.revoked), fromStart);
+  }
+  function row(k) {
+    return h('tr', { class: k.revoked ? 'dim' : null },
       h('td', { class: 'mono' }, k.name, uncTag(k.uncensored)), own ? null : h('td', { class: 'mono' }, k.owner || '–'),
       h('td', { class: 'mono muted' }, k.prefix + '…'), h('td', {}, quotaLabel(k)),
       h('td', { class: 'num' }, tokens(tok(k.usage.month))), h('td', { class: 'num' }, num(k.usage.month.requests)),
@@ -1491,9 +1594,9 @@ function keysManageCard(title, keys, own) {
       h('td', {}, k.revoked ? null : h('div', { class: 'actions' },
         own && !k.recording ? h('button', { class: 'btn small', type: 'button', onclick: () => startRecording(k) }, t('rec.start')) : null,
         own && k.recording ? h('button', { class: 'btn small', type: 'button', onclick: () => act(() => api('POST', '/recordings/stop', { key_id: k.id }), t('rec.stopped')) }, t('rec.stop')) : null,
-        h('button', { class: 'btn small danger', type: 'button', onclick: () => revokeKey(k) }, t('keys.revoke')))))));
+        h('button', { class: 'btn small danger', type: 'button', onclick: () => revokeKey(k) }, t('keys.revoke')))));
   }
-  hide.addEventListener('change', update);
+  hide.addEventListener('change', () => update(true));
   update();
   return h('section', { class: 'card' },
     h('div', { class: 'card-head' }, h('h2', {}, title),
@@ -1501,8 +1604,8 @@ function keysManageCard(title, keys, own) {
     keys.length ? h('div', { class: 'table-wrap' }, h('table', {},
       h('thead', {}, h('tr', {}, h('th', {}, t('col.name')), own ? null : h('th', {}, t('col.owner')), h('th', {}, t('col.key')), h('th', {}, t('col.quota')),
         h('th', { class: 'num' }, t('col.tokens_month')), h('th', { class: 'num' }, t('col.requests_month')), h('th', {}, t('col.status')), h('th', {}, h('span', { class: 'sr-only' }, t('col.actions'))))),
-      body))
-      : h('p', { class: 'empty' }, t('keys.none_short')));
+      body)) : null,
+    keys.length ? pages.nav : h('p', { class: 'empty' }, t('keys.none_short')));
 }
 
 /** Keys anderer Personen mit Suche: für Lecturer die gegen ihre Kontingente, für Administratoren alle */
@@ -1515,20 +1618,21 @@ async function keysAdminPage(mode) {
   const showRevoked = h('input', { type: 'checkbox', id: 'show-revoked', checked: state.keyShowRevoked });
   const body = h('tbody', {});
   const count = h('span', { class: 'muted' });
-  function update() {
+  const pages = pager('keys.' + mode, (part) => body.replaceChildren(...part.map((k) => h('tr', { class: k.revoked ? 'dim' : null },
+    h('td', { class: 'mono' }, k.name, uncTag(k.uncensored)), h('td', { class: 'mono' }, k.owner || '–'), h('td', { class: 'mono muted' }, k.prefix + '…'),
+    h('td', {}, quotaLabel(k)), h('td', { class: 'num' }, tokens(tok(k.usage.month))), h('td', {}, keyState(k)),
+    h('td', {}, k.revoked ? null : h('div', { class: 'actions' }, h('button', { class: 'btn small danger', type: 'button', onclick: () => revokeKey(k) }, t('keys.revoke'))))))));
+  function update(fromStart) {
     state.keySearch = search.value;
     state.keyShowRevoked = showRevoked.checked;
     const q = search.value.trim().toLowerCase();
     const shown = list.filter((k) => (showRevoked.checked || !k.revoked)
       && (!q || [k.name, k.owner, k.prefix, k.quota && k.quota.name, k.uncensored ? t('unc.tag') : null].some((v) => v && v.toLowerCase().includes(q))));
-    body.replaceChildren(...shown.map((k) => h('tr', { class: k.revoked ? 'dim' : null },
-      h('td', { class: 'mono' }, k.name, uncTag(k.uncensored)), h('td', { class: 'mono' }, k.owner || '–'), h('td', { class: 'mono muted' }, k.prefix + '…'),
-      h('td', {}, quotaLabel(k)), h('td', { class: 'num' }, tokens(tok(k.usage.month))), h('td', {}, keyState(k)),
-      h('td', {}, k.revoked ? null : h('div', { class: 'actions' }, h('button', { class: 'btn small danger', type: 'button', onclick: () => revokeKey(k) }, t('keys.revoke')))))));
+    pages.set(shown, fromStart);
     count.textContent = t('keys.count', { shown: num(shown.length), total: num(list.length) });
   }
-  search.addEventListener('input', update);
-  showRevoked.addEventListener('change', update);
+  search.addEventListener('input', () => update(true));
+  showRevoked.addEventListener('change', () => update(true));
   update();
   const admin = mode === 'admin';
   return h('div', { class: 'stack' },
@@ -1539,7 +1643,8 @@ async function keysAdminPage(mode) {
       h('div', { class: 'table-wrap' }, h('table', {},
         h('thead', {}, h('tr', {}, h('th', {}, t('col.name')), h('th', {}, t('col.owner')), h('th', {}, t('col.key')), h('th', {}, t('col.quota')),
           h('th', { class: 'num' }, t('col.tokens_month')), h('th', {}, t('col.status')), h('th', {}, h('span', { class: 'sr-only' }, t('col.actions'))))),
-        body))));
+        body)),
+      pages.nav));
 }
 
 function revokeKey(k) {
@@ -1564,13 +1669,14 @@ function recordingsCard(recordings, keys) {
   const hide = h('input', { type: 'checkbox', id: 'hide-past-recordings', checked: state.hidePastRecordings ?? true });
   const body = h('tbody', {});
   const empty = h('p', { class: 'empty' });
-  function update() {
-    state.hidePastRecordings = hide.checked;
-    const shown = recordings.slice().reverse().filter((r) => !hide.checked || !past(r));
-    body.replaceChildren(...shown.map((r) => h('tr', { class: past(r) ? 'dim' : null },
+  const pages = pager('recordings', (part) => body.replaceChildren(...part.map((r) => h('tr', { class: past(r) ? 'dim' : null },
       h('td', { class: 'mono' }, r.id), h('td', {}, keyLabel(r.key_id)), h('td', { class: 'num' }, r.written + ' / ' + r.count),
       h('td', {}, r.state), h('td', { class: 'muted' }, r.end_reason || '–'),
-      h('td', {}, r.phase === 'ready' ? h('a', { class: 'btn small primary', href: '/omega/api/recordings/' + r.id + '/download', download: t('rec.filename', { id: r.id }), onclick: () => setTimeout(render, 1500) }, t('rec.download')) : null))));
+      h('td', {}, r.phase === 'ready' ? h('a', { class: 'btn small primary', href: '/omega/api/recordings/' + r.id + '/download', download: t('rec.filename', { id: r.id }), onclick: () => setTimeout(render, 1500) }, t('rec.download')) : null)))));
+  function update(fromStart) {
+    state.hidePastRecordings = hide.checked;
+    const shown = recordings.slice().reverse().filter((r) => !hide.checked || !past(r));
+    pages.set(shown, fromStart);
     empty.hidden = shown.length > 0;
     empty.textContent = recordings.length ? t('rec.none_current') : t('rec.none');
     table.hidden = !shown.length;
@@ -1578,13 +1684,13 @@ function recordingsCard(recordings, keys) {
   const table = h('div', { class: 'table-wrap' }, h('table', {},
     h('thead', {}, h('tr', {}, h('th', {}, t('col.no')), h('th', {}, t('col.key')), h('th', { class: 'num' }, t('rec.entries')), h('th', {}, t('cal.state')), h('th', {}, t('rec.end')), h('th', {}, h('span', { class: 'sr-only' }, t('col.actions'))))),
     body));
-  hide.addEventListener('change', update);
+  hide.addEventListener('change', () => update(true));
   update();
   return h('section', { class: 'card' },
     h('div', { class: 'card-head' }, h('h2', {}, t('rec.title')),
       pastCount ? h('label', { class: 'check', for: 'hide-past-recordings' }, hide, t('rec.hide_past', { n: pastCount })) : null),
     h('span', { class: 'hint' }, t('rec.hint')),
-    table, empty);
+    table, pages.nav, empty);
 }
 
 // ---------- Anwendungen ----------
@@ -1753,13 +1859,36 @@ function endpointsCard(models) {
   const base = location.origin;
   // Zuerst die OpenAI-API über alle Engines; dort heißen die Modelle engine/modell
   const rows = [['all', t('endpoints.all') + ' (' + t('endpoints.openai') + ')'], ['ollama', 'Ollama'], ['llamacpp', 'llama.cpp (' + t('endpoints.openai') + ')'], ['vllm', 'vLLM (' + t('endpoints.openai') + ')']];
+  // Filter nach Modalität, gemeinsam für alle Listen; angeboten wird nur, was es gibt
+  const filters = MODEL_FILTERS.filter(([key, fits]) => key === 'all' || models.some(fits));
+  if (!filters.some(([key]) => key === state.modelFilter)) state.modelFilter = 'all';
+  const redraws = [];
   const list = (engine) => {
     const all = engine === 'all';
     const of = models.filter((m) => all || m.engine === engine).sort((a, b) => (all ? a.id.localeCompare(b.id) : a.model.localeCompare(b.model)));
-    return h('details', { class: 'endpoint-models' }, h('summary', {}, tn('endpoints.models', of.length)),
-      of.length ? h('ul', { class: 'model-list' }, of.map((m) => h('li', {},
-        h('span', { class: 'mono' }, all ? m.id : m.model, uncTag(m.uncensored)), h('span', { class: 'hint' }, m.nodes.join(', ')), h('span', { class: 'hint mono size', title: sizeTip(m) }, modelSize(m)))))
-        : h('p', { class: 'empty' }, t('models.none')));
+    const ul = h('ul', { class: 'model-list' });
+    const summary = h('summary', {});
+    const chips = filters.length > 2 ? h('div', { class: 'model-filters', role: 'group', 'aria-label': t('endpoints.filter') },
+      h('span', { class: 'hint' }, t('endpoints.show')),
+      filters.map(([key]) => h('button', { type: 'button', class: 'fchip', 'data-filter': key,
+        onclick: () => { state.modelFilter = key; redraws.forEach((r) => r()); } }, t('endpoints.filter_' + key)))) : null;
+    const empty = h('p', { class: 'empty' }, of.length ? t('endpoints.filter_none') : t('models.none'));
+    const draw = () => {
+      const fits = MODEL_FILTERS.find(([key]) => key === state.modelFilter)[1];
+      const shown = of.filter(fits);
+      summary.textContent = shown.length === of.length ? tn('endpoints.models', of.length) : t('common.of', { a: num(shown.length), b: tn('endpoints.models', of.length) });
+      if (chips) for (const b of chips.querySelectorAll('.fchip')) b.setAttribute('aria-pressed', String(b.dataset.filter === state.modelFilter));
+      ul.replaceChildren(...shown.map((m) => h('li', {},
+        h('div', { class: 'mname' }, h('span', { class: 'mono' }, all ? m.id : m.model, uncTag(m.uncensored)),
+          m.purpose ? h('span', { class: 'purpose' }, m.purpose) : null),
+        modalityIcons(m),
+        h('span', { class: 'hint nodes' }, m.nodes.join(', ')), h('span', { class: 'hint mono size', title: sizeTip(m) }, modelSize(m)))));
+      ul.hidden = !shown.length;
+      empty.hidden = shown.length > 0;
+    };
+    redraws.push(draw);
+    draw();
+    return h('details', { class: 'endpoint-models' }, summary, of.length ? chips : null, ul, empty);
   };
   return h('section', { class: 'card' }, h('h2', {}, t('endpoints.title')),
     h('div', { class: 'table-wrap' }, h('table', {}, h('tbody', {}, rows.flatMap(([engine, name]) => {
@@ -1771,6 +1900,8 @@ function endpointsCard(models) {
         h('tr', {}, h('td', { colspan: 3 }, list(engine))),
       ];
     })))),
+    models.length ? h('div', { class: 'legend' }, INPUTS.concat('embedding').map((m) => h('span', {}, modIcon(m), modName(m))),
+      h('span', {}, h('span', { class: 'mod unknown', 'aria-hidden': 'true' }, '?'), t('mod.unknown_short')), h('span', {}, t('mod.legend'))) : null,
     h('span', { class: 'hint' }, t('endpoints.all_names')),
     h('span', { class: 'hint' }, t('endpoints.which_models')
       + (uncensoredInfo().sees ? ' ' + t('endpoints.uncensored') : '')),
@@ -2023,11 +2154,11 @@ function accountContent(u, sessions, methods) {
       h('div', { class: 'actions' },
         h('a', { class: 'btn', href: '/omega/api/me/gdpr/report', target: '_blank', rel: 'noopener' }, t('account.gdpr_button')))),
     h('section', { class: 'card' }, h('h2', {}, t('sessions.title')),
-      h('div', { class: 'table-wrap' }, h('table', {},
-        h('thead', {}, h('tr', {}, h('th', {}, t('sessions.session')), h('th', {}, t('col.created')), h('th', {}, t('sessions.valid_until')), h('th', {}, t('cal.note')), h('th', {}, h('span', { class: 'sr-only' }, t('col.actions'))))),
-        h('tbody', {}, sessions.slice().reverse().map((s) => h('tr', { class: s.revoked ? 'dim' : null },
+      pagedTable('sessions', sessions.slice().reverse(),
+        h('tr', {}, h('th', {}, t('sessions.session')), h('th', {}, t('col.created')), h('th', {}, t('sessions.valid_until')), h('th', {}, t('cal.note')), h('th', {}, h('span', { class: 'sr-only' }, t('col.actions')))),
+        (s) => h('tr', { class: s.revoked ? 'dim' : null },
           h('td', { class: 'mono' }, s.prefix + '…'), h('td', {}, when(s.created_at)), h('td', {}, s.revoked ? t('key.revoked') : when(s.expires_at)), h('td', {}, s.note),
-          h('td', {}, s.revoked ? null : h('button', { class: 'btn small danger', type: 'button', onclick: () => act(() => api('DELETE', '/sessions/' + s.id), t('sessions.ended')) }, t('sessions.end'))))))))));
+          h('td', {}, s.revoked ? null : h('button', { class: 'btn small danger', type: 'button', onclick: () => act(() => api('DELETE', '/sessions/' + s.id), t('sessions.ended')) }, t('sessions.end')))))));
 }
 
 /** Sprache des Kontos: eine eigene oder die der Installation; gilt für Oberfläche und Mails */
@@ -2067,18 +2198,18 @@ async function groupsPage() {
   return h('div', { class: 'stack' },
     head(t('section.teaching'), t('page.groups'), t('groups.sub')),
     h('div', { class: 'row top' },
-      h('section', { class: 'card grow' }, h('h2', {}, t('groups.mine')), groupsTable(own, false)),
+      h('section', { class: 'card grow' }, h('h2', {}, t('groups.mine')), groupsTable('groups.own', own, false)),
       h('section', { class: 'card grow' }, h('h2', {}, t('groups.new')), groupForm)),
-    h('section', { class: 'card' }, h('h2', {}, t('overview.my_quotas')), quotasTable(ownQuotas, false)),
+    h('section', { class: 'card' }, h('h2', {}, t('overview.my_quotas')), quotasTable('quotas.own', ownQuotas, false)),
     quotaForm(own, null, models));
 }
 
-function groupsTable(groups, showOwner) {
-  return groups.length ? h('div', { class: 'table-wrap' }, h('table', {},
-    h('thead', {}, h('tr', {}, h('th', {}, t('col.group')), h('th', { class: 'num' }, t('groups.members')), showOwner ? h('th', {}, t('groups.managed_by')) : null)),
-    h('tbody', {}, groups.map((g) => h('tr', {},
+function groupsTable(key, groups, showOwner) {
+  return groups.length ? pagedTable(key, groups,
+    h('tr', {}, h('th', {}, t('col.group')), h('th', { class: 'num' }, t('groups.members')), showOwner ? h('th', {}, t('groups.managed_by')) : null),
+    (g) => h('tr', {},
       h('td', {}, h('a', { class: 'mono', href: '#/group/' + encodeURIComponent(g.name) }, g.name)), h('td', { class: 'num' }, g.members),
-      showOwner ? h('td', { class: 'mono' }, g.owner || '–') : null)))))
+      showOwner ? h('td', { class: 'mono' }, g.owner || '–') : null))
     : h('p', { class: 'empty' }, t('groups.none'));
 }
 
@@ -2090,25 +2221,26 @@ async function allGroupsPage() {
   const otherQuotas = quotas.filter((q) => q.owner_id !== me.id);
   const search = h('input', { type: 'search', class: 'field', placeholder: t('groups.search_placeholder'), 'aria-label': t('groups.search') });
   const tableWrap = h('div', {});
-  function update() {
+  function update(fromStart) {
     const q = search.value.trim().toLowerCase();
-    tableWrap.replaceChildren(groupsTable(others.filter((g) => !q || g.name.toLowerCase().includes(q) || (g.owner || '').toLowerCase().includes(q)), true));
+    if (fromStart) state.pages['groups.all'] = 0;
+    tableWrap.replaceChildren(...groupsTable('groups.all', others.filter((g) => !q || g.name.toLowerCase().includes(q) || (g.owner || '').toLowerCase().includes(q)), true));
   }
-  search.addEventListener('input', update);
+  search.addEventListener('input', () => update(true));
   update();
   return h('div', { class: 'stack' },
     head(t('section.admin'), t('page.allgroups'), t('groups.all_sub')),
     h('section', { class: 'card' }, h('h2', {}, t('col.groups')), h('div', { class: 'toolbar' }, search), tableWrap),
-    h('section', { class: 'card' }, h('h2', {}, t('overview.quotas')), quotasTable(otherQuotas, true)),
+    h('section', { class: 'card' }, h('h2', {}, t('overview.quotas')), quotasTable('quotas.all', otherQuotas, true)),
     quotaForm(others, null, models));
 }
 
-function quotasTable(quotas, showOwner) {
-  return quotas.length ? h('div', { class: 'table-wrap' }, h('table', {},
-    h('thead', {}, h('tr', {}, h('th', {}, t('col.quota')), h('th', {}, t('col.assigned')), showOwner ? h('th', {}, t('col.by')) : null, h('th', {}, t('quota.limits')), h('th', { class: 'num' }, t('keys.title')))),
-    h('tbody', {}, quotas.map((q) => h('tr', {},
+function quotasTable(key, quotas, showOwner) {
+  return quotas.length ? pagedTable(key, quotas,
+    h('tr', {}, h('th', {}, t('col.quota')), h('th', {}, t('col.assigned')), showOwner ? h('th', {}, t('col.by')) : null, h('th', {}, t('quota.limits')), h('th', { class: 'num' }, t('keys.title'))),
+    (q) => h('tr', {},
       h('td', {}, h('a', { href: '#/quota/' + q.id }, q.name), uncTag(q.uncensored)), h('td', {}, q.target || '–'), showOwner ? h('td', { class: 'mono' }, q.owner || '–') : null,
-      h('td', { class: 'wrap' }, q.describe), h('td', { class: 'num' }, q.keys))))))
+      h('td', { class: 'wrap' }, q.describe), h('td', { class: 'num' }, q.keys)))
     : h('p', { class: 'empty' }, t('quota.none'));
 }
 
@@ -2240,17 +2372,17 @@ async function groupPage(name) {
       } }, t('groups.delete'))),
     h('div', { class: 'row top' },
       h('section', { class: 'card grow' }, h('h2', {}, t('groups.members')),
-        g.members.length ? h('div', { class: 'table-wrap' }, h('table', {},
-          h('thead', {}, h('tr', {}, h('th', {}, t('col.user')), h('th', {}, t('cal.state')), h('th', {}, h('span', { class: 'sr-only' }, t('col.actions'))))),
-          h('tbody', {}, g.members.map((m) => h('tr', {},
+        g.members.length ? pagedTable('group.members:' + g.name, g.members,
+          h('tr', {}, h('th', {}, t('col.user')), h('th', {}, t('cal.state')), h('th', {}, h('span', { class: 'sr-only' }, t('col.actions')))),
+          (m) => h('tr', {},
             h('td', { class: 'mono' }, m.username),
             h('td', {}, m.state === 'no_account' ? h('span', { class: 'chip' }, t('member.no_account')) : m.state === 'locked' || m.state === 'disabled' ? h('span', { class: 'chip bad' }, t('member.' + m.state)) : ROLE[m.state] || m.state),
-            h('td', {}, h('div', { class: 'actions' }, h('button', { class: 'btn small danger', type: 'button', onclick: () => act(() => api('DELETE', '/groups/' + encodeURIComponent(g.name) + '/members/' + encodeURIComponent(m.username)), t('groups.member_removed', { name: m.username })) }, t('common.remove')))))))))
+            h('td', {}, h('div', { class: 'actions' }, h('button', { class: 'btn small danger', type: 'button', onclick: () => act(() => api('DELETE', '/groups/' + encodeURIComponent(g.name) + '/members/' + encodeURIComponent(m.username)), t('groups.member_removed', { name: m.username })) }, t('common.remove'))))))
           : h('p', { class: 'empty' }, t('groups.no_members'))),
       h('section', { class: 'card grow' }, h('h2', {}, t('groups.add_people')), add,
         h('span', { class: 'hint' }, t('groups.add_hint')))),
     h('section', { class: 'card' }, h('h2', {}, t('groups.quotas')),
-      quotasTable(g.quotas.map((q) => ({ ...q, target: t('quota.target_group', { name: g.name }), describe: describeQuota(q), keys: '–' })), false)),
+      quotasTable('group.quotas:' + g.name, g.quotas.map((q) => ({ ...q, target: t('quota.target_group', { name: g.name }), describe: describeQuota(q), keys: '–' })), false)),
     quotaForm([], 'group:' + g.name, models));
 }
 
@@ -2279,12 +2411,12 @@ async function quotaPage(id) {
       q.purpose ? [h('br'), t('unc.purpose_inline', { purpose: q.purpose })] : null) : null,
     h('section', { class: 'card' }, h('h2', {}, t('quota.limits')), h('p', {}, q.describe), q.note ? h('p', { class: 'muted' }, q.note) : null),
     h('section', { class: 'card' }, h('h2', {}, manages ? t('quota.usage_per_person') : t('quota.your_usage')),
-      q.usage.length ? h('div', { class: 'table-wrap' }, h('table', {},
-        h('thead', {}, h('tr', {}, h('th', {}, t('col.person')), Object.values(PERIOD).map((p) => h('th', { class: 'num' }, t('quota.col_tokens', { period: p }))), h('th', { class: 'num' }, t('usage.requests_today')))),
-        h('tbody', {}, q.usage.map((p) => h('tr', {},
+      q.usage.length ? pagedTable('quota.usage:' + q.id, q.usage,
+        h('tr', {}, h('th', {}, t('col.person')), Object.values(PERIOD).map((p) => h('th', { class: 'num' }, t('quota.col_tokens', { period: p }))), h('th', { class: 'num' }, t('usage.requests_today'))),
+        (p) => h('tr', {},
           h('td', { class: 'mono' }, personLabel(p)),
           Object.keys(PERIOD).map((k) => h('td', { class: 'num' }, tokens(tok(p.usage[k])) + (q.tokens[k] != null ? ' / ' + tokens(q.tokens[k]) : ''))),
-          h('td', { class: 'num' }, num(p.usage.day.requests) + (q.requests.day != null ? ' / ' + num(q.requests.day) : '')))))))
+          h('td', { class: 'num' }, num(p.usage.day.requests) + (q.requests.day != null ? ' / ' + num(q.requests.day) : ''))))
         : h('p', { class: 'empty' }, t('quota.no_usage'))));
 }
 
@@ -2437,9 +2569,9 @@ async function uncensoredPage() {
         : h('p', { class: 'empty' }, t('unc.no_models')),
       h('span', { class: 'hint' }, t('unc.mark_hint'))),
     h('section', { class: 'card' }, h('h2', {}, t('role.lecturer')),
-      data.lecturers.length ? h('div', { class: 'table-wrap' }, h('table', {},
-        h('thead', {}, h('tr', {}, h('th', {}, t('role.lecturer')), h('th', {}, t('unc.may_grant')))),
-        h('tbody', {}, data.lecturers.map((l) => h('tr', {},
+      data.lecturers.length ? pagedTable('uncensored.lecturers', data.lecturers,
+        h('tr', {}, h('th', {}, t('role.lecturer')), h('th', {}, t('unc.may_grant'))),
+        (l) => h('tr', {},
           h('td', { class: 'mono' }, l.username, uncTag(l.uncensored)),
           h('td', {}, toggle(t('unc.may_grant_label', { name: l.username }), l.uncensored, (e) => {
             if (!e.target.checked && !confirm(t('unc.revoke_confirm', { name: l.username }))) {
@@ -2448,9 +2580,138 @@ async function uncensoredPage() {
             }
             act(() => api('PUT', '/uncensored/lecturers/' + encodeURIComponent(l.username), { uncensored: e.target.checked }),
               t(e.target.checked ? 'unc.granted' : 'unc.revoked', { name: l.username }));
-          })))))))
+          }))))
         : h('p', { class: 'empty' }, t('unc.no_lecturers')),
       h('span', { class: 'hint' }, t('unc.revoke_hint'))));
+}
+
+// ---------- Modellkatalog ----------
+
+/** Was jedes Modell versteht und erzeugt und wofür es da ist; die Engines schlagen vor, der
+ *  Administrator legt fest. Alle sehen es unter „Endpunkte“ auf der Seite API-Keys. */
+async function catalogPage() {
+  const models = await api('GET', '/catalog');
+  const search = h('input', { type: 'search', class: 'field', placeholder: t('catalog.search_placeholder'), 'aria-label': t('catalog.search'), value: state.catalogSearch || '' });
+  const engines = ['all', ...['ollama', 'llamacpp', 'vllm'].filter((e) => models.some((m) => m.engine === e))];
+  if (!engines.includes(state.catalogEngine)) state.catalogEngine = 'all';
+  const engineFilter = engines.length > 2 ? segmented('catalog-engine', engines.map((e) => [e, e === 'all' ? t('catalog.all') : ENGINE[e]]), state.catalogEngine,
+    (v) => { state.catalogEngine = v; update(true); }) : null;
+  const count = h('span', { class: 'muted' });
+  const rows = h('tbody', {});
+  const pages = pager('catalog', (part) => rows.replaceChildren(...part.map(row)));
+  const unknown = models.filter((m) => !m.input.length).length;
+  const SOURCE = { auto: ['good', t('catalog.src_auto'), t('catalog.src_auto_tip')], manual: ['accent', t('catalog.src_manual'), t('catalog.src_manual_tip')], unknown: ['', t('catalog.src_unknown'), t('catalog.src_unknown_tip')] };
+  const source = (m) => (m.manual ? 'manual' : m.input.length ? 'auto' : 'unknown');
+  const sourceChip = (m) => { const [cls, label, tip] = SOURCE[source(m)]; return h('span', { class: 'chip ' + cls, title: tip }, label); };
+  const grid = (list, all, label) => h('span', { class: 'mods' }, h('span', { class: 'sr-only' }, label + ': ' + (list.length ? list.map(modName).join(', ') : t('mod.unknown'))),
+    all.map((x) => modIcon(x, list.includes(x))));
+
+  const page = h('div', { class: 'stack' },
+    head(t('section.admin'), t('page.catalog'), t('catalog.sub'),
+      h('button', { class: 'btn', type: 'button', onclick: (e) => {
+        e.currentTarget.disabled = true;
+        act(() => api('POST', '/catalog/detect'), (r) => tn('catalog.detected', r.detected));
+      } }, icon('refresh'), t('catalog.detect'))),
+    unknown ? h('div', { class: 'notice warn', role: 'status' }, icon('uncensored'), tn('catalog.unknown_notice', unknown)) : null,
+    h('section', { class: 'card' },
+      h('div', { class: 'toolbar' }, search, engineFilter, count),
+      models.length ? [h('div', { class: 'table-wrap' }, h('table', { class: 'catalog' },
+        h('thead', {}, h('tr', {}, h('th', {}, t('col.model')), h('th', {}, t('catalog.input')), h('th', {}, t('catalog.output')),
+          h('th', {}, t('catalog.purpose')), h('th', {}, t('catalog.source')), h('th', {}, h('span', { class: 'sr-only' }, t('col.actions'))))),
+        rows)), pages.nav,
+      h('div', { class: 'legend' },
+        h('span', {}, h('span', { class: 'mod' }), t('catalog.legend_on')), h('span', {}, h('span', { class: 'mod off' }), t('catalog.legend_off')),
+        ...Object.keys(SOURCE).map((k) => h('span', {}, h('span', { class: 'chip ' + SOURCE[k][0] }, SOURCE[k][1]), SOURCE[k][2])))]
+        : h('p', { class: 'empty' }, t('models.none'))));
+
+  search.addEventListener('input', () => update(true));
+  update(false);
+  return page;
+
+  function update(fromStart) {
+    state.catalogSearch = search.value;
+    const q = search.value.trim().toLowerCase();
+    const shown = models.filter((m) => (state.catalogEngine === 'all' || m.engine === state.catalogEngine)
+      && (!q || [m.id, ...Object.values(m.purposes)].some((v) => v.toLowerCase().includes(q))));
+    count.textContent = t('common.of', { a: num(shown.length), b: num(models.length) });
+    pages.set(shown, fromStart);
+  }
+
+  function row(m) {
+    return h('tr', {},
+      h('td', {}, h('span', { class: 'chip ' + m.engine }, ENGINE[m.engine]), ' ', h('span', { class: 'mono' }, m.model, uncTag(m.uncensored))),
+      h('td', {}, grid(m.input, INPUTS, t('catalog.input'))),
+      h('td', {}, grid(m.output, OUTPUTS, t('catalog.output'))),
+      h('td', { class: 'wrap' }, m.purpose ? m.purpose : h('span', { class: 'muted' }, t('catalog.no_purpose'))),
+      h('td', {}, sourceChip(m)),
+      h('td', {}, h('div', { class: 'actions' }, h('button', { class: 'btn small', type: 'button', onclick: () => editModel(m) }, t('catalog.edit')))));
+  }
+
+  /** Bearbeiten eines Modells im Overlay: Ein- und Ausgabe, Einsatzzweck je Sprache */
+  function editModel(m) {
+    const det = m.detected;
+    const toggles = (all, current, detected) => h('div', { class: 'toggles' }, all.map((x) => {
+      const b = h('button', { type: 'button', class: 'tog', 'data-mod': x, 'aria-pressed': String(current.includes(x)),
+        onclick: () => b.setAttribute('aria-pressed', b.getAttribute('aria-pressed') === 'true' ? 'false' : 'true') },
+      icon('m.' + x), modName(x),
+      detected.includes(x) ? [h('span', { class: 'det', title: t('catalog.detected_mark') }), h('span', { class: 'sr-only' }, ' (' + t('catalog.detected_mark') + ')')] : null);
+      return b;
+    }));
+    const inputs = toggles(INPUTS, m.input, det ? det.input : []);
+    const outputs = toggles(OUTPUTS, m.output, det ? det.output : []);
+    const picked = (box) => [...box.querySelectorAll('[aria-pressed=true]')].map((b) => b.dataset.mod);
+    // Ein Feld je Sprache, die der Proxy kennt; die Sprache der Installation zuerst, ihr Text
+    // gilt auch dort, wo eine Übersetzung fehlt
+    const install = state.me.install_language;
+    const langs = (state.me.languages || [{ code: install, name: install }]).slice()
+      .sort((a, b) => (b.code === install) - (a.code === install));
+    const purposes = langs.map((l) => {
+      const input = h('input', { id: 'catalog-purpose-' + l.code, class: 'field', maxlength: 120, lang: l.code,
+        value: m.purposes[l.code] || '', placeholder: l.code === I18N.lang ? t('catalog.purpose_placeholder') : '' });
+      const counter = h('span', { class: 'hint mono' });
+      const countChars = () => { counter.textContent = input.value.length + ' / 120'; };
+      input.addEventListener('input', countChars);
+      countChars();
+      return { code: l.code, input, el: h('div', { class: 'field-group' },
+        h('label', { for: input.id }, t('catalog.purpose_in', { language: l.name })), input,
+        h('div', { class: 'hint-row' }, h('span', { class: 'hint' }, l.code === install ? t('catalog.purpose_install') : ''), counter)) };
+    });
+    const error = h('div', { class: 'notice error', role: 'alert', hidden: true });
+    const how = det ? t('catalog.via_' + det.via, { raw: det.raw, when: when(det.at) }) : t('catalog.not_detected_' + m.engine);
+    let close;
+    const save = async (input, output) => {
+      try {
+        await api('PUT', '/catalog', { model: m.id, input, output, purposes: Object.fromEntries(purposes.map((p) => [p.code, p.input.value])) });
+        close();
+        state.flash = { kind: 'ok', text: t('catalog.saved', { name: m.model }) };
+        await render();
+      } catch (e) {
+        error.textContent = e.message;
+        error.hidden = false;
+      }
+    };
+    close = openOverlay([t('catalog.edit_title'), ' ', h('span', { class: 'mono' }, m.id)], (done) => h('div', { class: 'stack small' },
+      h('div', { class: 'catalog-edit-head' }, sourceChip(m), h('span', { class: 'hint det-legend' }, h('span', { class: 'det' }), t('catalog.detected_mark'))),
+      h('div', { class: 'notice' }, icon('info'), h('span', {}, how)),
+      h('div', { class: 'edit-grid' },
+        h('fieldset', {}, h('legend', {}, t('catalog.input_legend')), inputs),
+        h('fieldset', {}, h('legend', {}, t('catalog.output_legend')), outputs)),
+      purposes.map((p) => p.el),
+      h('span', { class: 'hint' }, t('catalog.purpose_hint')),
+      error,
+      h('div', { class: 'actions' },
+        h('button', { class: 'btn primary', type: 'button', onclick: () => {
+          const input = picked(inputs), output = picked(outputs);
+          // Ohne Erkennung und ohne Auswahl bleibt es beim Zweck
+          if (!det && !input.length && !output.length) save(null, null);
+          else save(input, output);
+        } }, t('catalog.save')),
+        h('button', { class: 'btn', type: 'button', disabled: !det || !m.manual, onclick: () => save(null, null) }, t('catalog.reset')),
+        h('button', { class: 'btn', type: 'button', onclick: done }, t('common.cancel')))));
+    // Zwei Spalten für Ein- und Ausgabe brauchen mehr Platz als ein gewöhnlicher Dialog
+    const dialogs = document.querySelectorAll('.dialog');
+    dialogs[dialogs.length - 1].classList.add('wide');
+  }
 }
 
 // ---------- Zeitplan ----------
@@ -2676,16 +2937,16 @@ async function schedulePage() {
     h('section', { class: 'card cal-card' },
       weekCalendar(entries, weekStart, { pick: (day, start, end) => newEntry({ day, start, end }), open: showEntry, byline: creator })),
     h('section', { class: 'card' }, h('h2', {}, t('sched.all')),
-      entries.length ? h('div', { class: 'table-wrap' }, h('table', {},
-        h('thead', {}, h('tr', {}, h('th', {}, t('quota.kind')), h('th', {}, t('sched.what')), h('th', {}, t('cal.when')), h('th', {}, t('cal.state')), h('th', {}, t('cal.note')), h('th', {}, t('col.by')), h('th', {}, h('span', { class: 'sr-only' }, t('col.actions'))))),
-        h('tbody', {}, entries.map((e) => h('tr', {},
+      entries.length ? pagedTable('schedule', entries,
+        h('tr', {}, h('th', {}, t('quota.kind')), h('th', {}, t('sched.what')), h('th', {}, t('cal.when')), h('th', {}, t('cal.state')), h('th', {}, t('cal.note')), h('th', {}, t('col.by')), h('th', {}, h('span', { class: 'sr-only' }, t('col.actions')))),
+        (e) => h('tr', {},
           h('td', {}, h('span', { class: 'chip' + (e.kind.kind === 'pin' ? ' accent' : '') }, KIND_LABEL[e.kind.kind] || e.kind.kind)),
           h('td', { class: 'mono wrap' }, e.subject, uncTag(entryUncensored(e))), h('td', { class: 'wrap' }, e.describe),
           h('td', {}, e.active ? h('span', { class: 'status' }, h('span', { class: 'dot good' }), t('key.active')) : h('span', { class: 'muted' }, t('sched.inactive'))),
           h('td', { class: 'wrap' }, e.note), h('td', { class: 'mono' }, creator(e)),
           h('td', {}, h('div', { class: 'actions' },
             e.editable ? h('button', { class: 'btn small', type: 'button', onclick: () => editEntry(e) }, t('common.edit')) : null,
-            h('button', { class: 'btn small danger', type: 'button', onclick: () => act(() => api('DELETE', '/schedule/' + e.id), t('sched.removed')) }, t('common.remove')))))))))
+            h('button', { class: 'btn small danger', type: 'button', onclick: () => act(() => api('DELETE', '/schedule/' + e.id), t('sched.removed')) }, t('common.remove'))))))
         : h('p', { class: 'empty' }, t('sched.empty'))));
 }
 
@@ -3062,22 +3323,27 @@ async function usersPage() {
   h('div', { class: 'actions' }, h('button', { class: 'btn primary', type: 'submit' }, t('users.create'))));
   const me = state.me.user;
   const userRows = h('tbody', {});
+  const pages = pager('users', (part) => userRows.replaceChildren(...part.map(userRow)));
   const page = h('div', { class: 'stack' },
     head(t('section.admin'), t('page.users'), tn('users.accounts', users.length)),
     h('section', { class: 'card' },
       h('div', { class: 'toolbar' }, search, h('label', { class: 'check', for: 'hide-blocked' }, hideBlocked, t('users.hide_blocked')), count),
       h('div', { class: 'table-wrap' }, h('table', {},
       h('thead', {}, h('tr', {}, h('th', {}, t('col.user')), h('th', {}, t('col.email')), h('th', {}, t('col.role')), h('th', {}, t('col.groups')), h('th', {}, t('cal.state')), h('th', {}, h('span', { class: 'sr-only' }, t('col.actions'))))),
-      userRows))),
+      userRows)),
+      pages.nav),
     h('section', { class: 'card' }, h('h2', {}, t('users.new')), form));
-  function update() {
+  function update(fromStart) {
     state.userSearch = search.value;
     state.hideBlocked = hideBlocked.checked;
     const q = search.value.trim().toLowerCase();
     const shown = users.filter((u) => (!hideBlocked.checked || (!u.blocked && u.active))
       && (!q || [u.username, u.email, ...u.groups].some((v) => v && v.toLowerCase().includes(q))));
     count.textContent = t('common.of', { a: num(shown.length), b: num(users.length) });
-    userRows.replaceChildren(...shown.map((u) => h('tr', { class: u.blocked || !u.active ? 'dim' : null },
+    pages.set(shown, fromStart);
+  }
+  function userRow(u) {
+    return h('tr', { class: u.blocked || !u.active ? 'dim' : null },
         h('td', { class: 'mono' }, u.username), h('td', {}, u.email || '–'),
         h('td', {}, h('select', { class: 'field', 'aria-label': t('users.role_of', { name: u.username }), onchange: (e) => patch(u, { role: e.target.value }, t('users.role_changed', { name: u.username, role: ROLE[e.target.value] })) },
           Object.entries(ROLE).map(([v, l]) => h('option', { value: v, selected: v === u.role }, l)))),
@@ -3087,31 +3353,68 @@ async function usersPage() {
           h('button', { class: 'btn small' + (u.blocked ? '' : ' danger'), type: 'button', onclick: () => patch(u, { blocked: !u.blocked }, t(u.blocked ? 'users.unblocked' : 'users.blocked', { name: u.username })) }, u.blocked ? t('users.unblock') : t('users.block')),
           h('button', { class: 'btn small', type: 'button', title: t('users.reset_title'), onclick: () => {
             if (confirm(t('users.reset_confirm', { name: u.username }))) act(() => api('DELETE', '/users/' + encodeURIComponent(u.username) + '/auth'), t('users.reset_done', { name: u.username }));
-          } }, t('users.reset')))))));
+          } }, t('users.reset')))));
   }
-  search.addEventListener('input', update);
-  hideBlocked.addEventListener('change', update);
+  search.addEventListener('input', () => update(true));
+  hideBlocked.addEventListener('change', () => update(true));
   update();
   return page;
 }
 
 // ---------- Audit-Log ----------
 
+// Das Audit-Log wächst ohne Ende; der Server liefert es seitenweise und sucht selbst.
+const AUDIT_PAGE = 100;
+
 async function auditPage() {
-  const [entries, outbox] = await Promise.all([api('GET', '/audit?limit=1000'), api('GET', '/outbox')]);
-  const search = h('input', { type: 'search', class: 'field', placeholder: t('audit.search_placeholder'), 'aria-label': t('audit.search') });
-  const count = h('span', { class: 'muted' });
+  const outbox = await api('GET', '/outbox');
+  const search = h('input', { type: 'search', class: 'field', placeholder: t('audit.search_placeholder'), 'aria-label': t('audit.search'), value: state.auditSearch || '' });
   const auditRows = h('tbody', {});
-  function update() {
-    const q = search.value.trim().toLowerCase();
-    const shown = entries.filter((e) => !q || [e.actor, e.action, ACTIONS[e.action], e.detail].some((v) => v && v.toLowerCase().includes(q)));
-    count.textContent = t('common.of', { a: num(shown.length), b: num(entries.length) });
-    auditRows.replaceChildren(...shown.slice(0, 300).map((e) => h('tr', {},
+  const nav = h('nav', { class: 'pager', 'aria-label': t('pager.label') });
+  const empty = h('p', { class: 'empty', hidden: true }, t('audit.none'));
+  let asked = 0;
+  /** Eine Seite holen; eine Zeile mehr zeigt, ob es danach weitergeht */
+  async function load(scroll) {
+    const q = search.value.trim();
+    const page = state.pages.audit || 0;
+    const ask = ++asked;
+    let path = '/audit?limit=' + (AUDIT_PAGE + 1) + '&offset=' + page * AUDIT_PAGE;
+    if (q) {
+      // Auch die übersetzten Beschriftungen der Vorgänge und Akteure finden
+      const lq = q.toLowerCase();
+      const codes = Object.entries({ ...ACTIONS, ...ACTORS }).filter(([, l]) => l && l.toLowerCase().includes(lq)).map(([c]) => c);
+      path += '&q=' + encodeURIComponent(q) + (codes.length ? '&match=' + encodeURIComponent(codes.join(',')) : '');
+    }
+    let entries;
+    try { entries = await api('GET', path); } catch (e) { state.flash = { kind: 'error', text: e.message }; return render(); }
+    if (ask !== asked) return; // inzwischen weitergetippt
+    // Hinter dem Ende (die Einträge wurden weniger): zurück auf die erste Seite
+    if (!entries.length && page > 0) { state.pages.audit = 0; return load(scroll); }
+    const more = entries.length > AUDIT_PAGE;
+    entries = entries.slice(0, AUDIT_PAGE);
+    auditRows.replaceChildren(...entries.map((e) => h('tr', {},
       h('td', { class: 'mono muted' }, when(e.ts)), h('td', { class: 'mono' }, actor(e.actor)),
       h('td', {}, ACTIONS[e.action] || e.action, uncTag(e.action.includes('uncensored'))), h('td', { class: 'wrap' }, e.detail))));
+    empty.hidden = entries.length > 0;
+    nav.hidden = page === 0 && !more;
+    const from = page * AUDIT_PAGE + 1;
+    pagerBar(nav, page > 0, more, t('pager.range', { from: num(from), to: num(from + entries.length - 1) }),
+      (d) => { state.pages.audit = page + d; load(true); });
+    if (scroll) scrollToList(nav);
   }
-  search.addEventListener('input', update);
-  update();
+  let typing = null;
+  search.addEventListener('input', () => {
+    state.auditSearch = search.value;
+    state.pages.audit = 0;
+    clearTimeout(typing);
+    typing = setTimeout(() => load(false), 250);
+  });
+  load(false);
+  const outboxList = h('ol', { class: 'events' });
+  const outboxPages = pager('outbox', (part) => outboxList.replaceChildren(...part.map((m) => h('li', {},
+    h('span', { class: 'mono' }, when(m.ts)), h('span', {}, h('b', {}, m.subject), ' ' + t('audit.to') + ' ', h('span', { class: 'mono' }, m.to || t('audit.no_address')),
+      m.error ? h('span', { class: 'hint' }, ' · ' + t('audit.attempts', { n: m.attempts, error: m.error })) : null)))), 10);
+  outboxPages.set(outbox.slice().reverse());
   const prune = h('form', {
     onsubmit: (e) => {
       e.preventDefault();
@@ -3130,15 +3433,13 @@ async function auditPage() {
       h('section', { class: 'card grow' }, h('h2', {}, t('audit.prune_title')), prune),
       h('section', { class: 'card grow' }, h('h2', {}, t('audit.outbox')),
         h('span', { class: 'hint' }, t('audit.outbox_hint')),
-        outbox.length ? h('ol', { class: 'events' }, outbox.slice().reverse().map((m) => h('li', {},
-          h('span', { class: 'mono' }, when(m.ts)), h('span', {}, h('b', {}, m.subject), ' ' + t('audit.to') + ' ', h('span', { class: 'mono' }, m.to || t('audit.no_address')),
-            m.error ? h('span', { class: 'hint' }, ' · ' + t('audit.attempts', { n: m.attempts, error: m.error })) : null))))
-          : h('p', { class: 'empty' }, t('audit.outbox_empty')))),
+        outbox.length ? [outboxList, outboxPages.nav] : h('p', { class: 'empty' }, t('audit.outbox_empty')))),
     h('section', { class: 'card' },
-      h('div', { class: 'toolbar' }, search, count),
+      h('div', { class: 'toolbar' }, search),
       h('div', { class: 'table-wrap' }, h('table', {},
       h('thead', {}, h('tr', {}, h('th', {}, t('audit.time')), h('th', {}, t('audit.who')), h('th', {}, t('audit.action')), h('th', {}, t('audit.details')))),
-      auditRows))));
+      auditRows)),
+      empty, nav));
 }
 
 // Die Vorgänge des Audit-Logs; die Beschriftung steht in der Sprachdatei unter action.<Vorgang>
@@ -3147,7 +3448,7 @@ const ACTIONS = labels('action', ['login', 'login.failed', 'login.magic', 'sessi
   'auth.passkey.add', 'auth.passkey.remove', 'auth.reset', 'auth.recovery.create', 'auth.recovery.use', 'user.enroll',
   'user.deactivate', 'user.activate', 'user.password', 'user.language', 'group.create', 'group.delete', 'group.add', 'group.remove',
   'quota.create', 'quota.create.uncensored', 'quota.remove', 'key.create', 'key.create.uncensored', 'key.revoke', 'key.quota',
-  'uncensored.mark', 'uncensored.unmark', 'uncensored.grant', 'uncensored.revoke', 'confirm.failed',
+  'uncensored.mark', 'uncensored.unmark', 'uncensored.grant', 'uncensored.revoke', 'confirm.failed', 'model.info',
   'schedule.add', 'schedule.update', 'schedule.remove', 'model.load', 'model.unload', 'model.load_failed', 'pin.load_failed',
   'recording.start', 'recording.end', 'recording.ready', 'recording.download', 'recording.delete', 'usage.prune',
   'gdpr.report', 'gdpr.delete', 'node.out', 'node.in', 'maintenance.start', 'maintenance.end']);

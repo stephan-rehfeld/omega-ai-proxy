@@ -14,6 +14,8 @@ import urllib.request
 os.environ["LC_ALL"] = "de_DE.UTF-8"
 
 T = "run"
+# Verzeichnis der Binaries; tools/coverage.sh setzt es auf einen instrumentierten Build
+BIN_DIR = os.environ.get("OMEGA_BIN_DIR", "../../target/debug")
 KEY = open(f"{T}/key.txt").read().strip()
 P = "http://127.0.0.1:8000"
 BUDGET = {"spark1": 1200, "spark2": 1000, "spark3": 800}

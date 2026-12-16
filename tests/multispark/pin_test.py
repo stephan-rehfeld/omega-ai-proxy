@@ -7,9 +7,9 @@ import sys
 import time
 
 sys.path.insert(0, os.path.dirname(os.path.abspath(__file__)))
-from common import Monitor, ask, check, failures, show_status, status  # noqa: E402
+from common import BIN_DIR, Monitor, ask, check, failures, show_status, status  # noqa: E402
 
-BIN = "../../target/debug/omega-proxy"
+BIN = f"{BIN_DIR}/omega-proxy"
 
 
 def pin(*args):

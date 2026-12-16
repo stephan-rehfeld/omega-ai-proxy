@@ -6,7 +6,7 @@ set -e
 # Die Kommandozeile spricht die Sprache des Systems; die Tests erwarten Deutsch
 export LC_ALL=de_DE.UTF-8
 cd "$(dirname "$0")"
-B=../../target/debug
+B=${OMEGA_BIN_DIR:-../../target/debug}
 mkdir -p run/logs1 run/logs2 run/gguf
 rm -f run/test.db* run/pids
 # proxy.toml entsteht aus proxy.base.toml; mit ldap.local.toml (nicht im Repo, etwa

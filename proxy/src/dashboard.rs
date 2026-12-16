@@ -943,4 +943,72 @@ mod tests {
             .count();
         assert_eq!(busy, 1);
     }
+
+    #[test]
+    fn public_schedule_hides_uncensored_models() {
+        use crate::schedule::{Entry, Kind, TimeSpec};
+        let db = Db::open(":memory:").unwrap();
+        db.set_model_uncensored("admin", "ollama/frei:latest", true)
+            .unwrap();
+        let add = |kind: Kind, note: &str| {
+            db.add_schedule(
+                "admin",
+                &Entry {
+                    id: 0,
+                    kind,
+                    time: TimeSpec::default(),
+                    note: note.into(),
+                    created_by: None,
+                },
+            )
+            .unwrap();
+        };
+        let pin = |model: &str| Kind::Pin {
+            node: "spark1".into(),
+            engine: "ollama".into(),
+            model: model.into(),
+        };
+        let window = |models: &[&str]| Kind::Window {
+            models: models.iter().map(|m| m.to_string()).collect(),
+        };
+        add(pin("frei:latest"), "versteckter Pin");
+        add(pin("qwen3:0.6b"), "Pin");
+        add(window(&["ollama/frei:latest"]), "nur uncensored");
+        add(
+            window(&["ollama/frei:latest", "ollama/qwen3:0.6b"]),
+            "gemischt",
+        );
+        let public = db.public_schedule().unwrap();
+        let notes: Vec<_> = public.iter().map(|e| e.note.clone().unwrap()).collect();
+        assert_eq!(notes, ["Pin", "gemischt"]);
+        match &public[1].kind {
+            Kind::Window { models } => assert_eq!(models, &["ollama/qwen3:0.6b"]),
+            other => panic!("{other:?}"),
+        }
+    }
+
+    #[test]
+    fn unknown_engines_keep_their_model_names() {
+        let db = Db::open(":memory:").unwrap();
+        let (key_id, _) = db.create_key("admin", "test", false, None, None).unwrap();
+        // Etwa eine Engine, die es nicht mehr gibt, in älteren Daten
+        for model in ["x", "x:latest"] {
+            db.conn()
+                .execute(
+                    "INSERT INTO usage (ts, key_id, engine, model, path, status, completion_tokens, duration_ms)
+                     VALUES (?1, ?2, 'alt', ?3, '/v1/chat/completions', 200, 7, 1)",
+                    rusqlite::params![crate::db::now(), key_id, model],
+                )
+                .unwrap();
+        }
+        let shares = db.model_shares(1).unwrap();
+        let mut models: Vec<_> = shares
+            .requests
+            .iter()
+            .map(|s| (s.model.as_str(), s.value))
+            .collect();
+        models.sort();
+        // Ohne bekannte Engine wird nichts zusammengelegt
+        assert_eq!(models, [("x", 1), ("x:latest", 1)]);
+    }
 }

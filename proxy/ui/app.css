@@ -70,6 +70,9 @@ h1, h2, h3, figure { margin: 0; }
 /* Gerüst mit Seitenleiste */
 .shell { min-height: 100vh; display: flex; flex-wrap: wrap; }
 .side { flex: 1 1 240px; max-width: 280px; background: var(--panel); border-right: 1px solid var(--line); padding: 20px 14px; display: flex; flex-direction: column; gap: 24px; }
+/* Seitenleiste bleibt beim Scrollen stehen, die Anmeldung sitzt so unten im Fenster.
+   Ist das Fenster zu niedrig, schieben die Menüeinträge sie nach unten und die Leiste scrollt für sich. */
+.side { position: sticky; top: 0; align-self: flex-start; height: 100vh; height: 100dvh; overflow-y: auto; }
 .main { flex: 999 1 560px; min-width: 0; padding: 28px 32px 48px; display: flex; flex-direction: column; gap: 20px; }
 .brand { display: flex; align-items: center; gap: 10px; padding: 0 6px; }
 .logo { width: 34px; height: 34px; border-radius: 8px; background: #2c2117; color: var(--accent); display: flex; align-items: center; justify-content: center; font-size: 20px; font-weight: 600; flex: 0 0 auto; }
@@ -272,7 +275,7 @@ pre.settings { margin: 8px 0 0; background: var(--sunken); border: 1px solid var
 
 /* Schmale Bildschirme: Seitenleiste wird zur Kopfleiste mit Menü */
 @media (max-width: 860px) {
-  .side { flex: 1 1 100%; max-width: none; border-right: 0; border-bottom: 1px solid var(--line); padding: 12px 16px; gap: 12px; }
+  .side { flex: 1 1 100%; max-width: none; border-right: 0; border-bottom: 1px solid var(--line); padding: 12px 16px; gap: 12px; position: static; align-self: auto; height: auto; overflow: visible; }
   .side .brand { justify-content: space-between; }
   .menu-toggle { display: inline-flex; }
   .side .nav, .side .me { display: none; }
@@ -308,9 +311,37 @@ tr.endpoint + tr td { padding-top: 0; white-space: normal; }
 .app-choice.on { border-color: var(--accent); background: var(--accent-bg); }
 .app-choice:focus-visible { outline: 2px solid var(--accent); outline-offset: 1px; }
 pre.config { white-space: pre; overflow-x: auto; color: var(--text); }
-.model-list { list-style: none; margin: 8px 0 4px; padding: 6px 14px; border: 1px solid var(--line); border-radius: 8px; }
-.model-list li { display: flex; align-items: center; gap: 10px; min-height: 28px; }
-.model-list .hint { margin-left: auto; }
+.model-list { list-style: none; margin: 8px 0 4px; padding: 2px 14px; border: 1px solid var(--line); border-radius: 8px; }
+.model-list li { display: flex; flex-wrap: wrap; align-items: center; gap: 6px 16px; min-height: 28px; padding: 7px 0; border-bottom: 1px solid var(--line); }
+.model-list li:last-child { border-bottom: 0; }
+.model-list .mname { flex: 1 1 280px; min-width: 0; display: flex; flex-direction: column; gap: 2px; }
+.model-list .mname .mono { overflow-wrap: anywhere; }
+.model-list .purpose { font-size: 13px; color: var(--muted); }
+.model-list .nodes { min-width: 6rem; }
+/* Filter der Modellliste nach Modalität */
+.model-filters { display: flex; flex-wrap: wrap; align-items: center; gap: 6px; margin: 10px 0 2px; }
+.fchip { display: inline-flex; align-items: center; min-height: 32px; padding: 0 12px; border-radius: 999px; border: 1px solid var(--line-3); background: var(--raised); color: var(--text-2); font: 500 12px var(--sans); cursor: pointer; }
+.fchip:hover { color: var(--text); }
+.fchip[aria-pressed="true"] { background: var(--accent-bg); border-color: #8a5a32; color: var(--accent-text); }
+.fchip:focus-visible, .tog:focus-visible { outline: 2px solid var(--accent); outline-offset: 1px; }
+/* Modalitäten als Icons: was ein Modell versteht und erzeugt */
+.mods, .mio { display: inline-flex; align-items: center; gap: 4px; }
+.mio { min-width: 150px; }
+.mio-arrow { display: inline-flex; color: var(--muted); margin: 0 2px; }
+.mod { width: 24px; height: 22px; border-radius: 6px; display: inline-flex; align-items: center; justify-content: center; box-sizing: border-box; background: var(--hover); border: 1px solid var(--line-2); color: var(--text); flex: 0 0 auto; }
+.mod.off { background: transparent; border: 1px dashed var(--line-3); color: var(--line-2); }
+.mod.unknown { background: transparent; border-style: dashed; color: var(--muted); font-size: 12px; font-weight: 600; }
+.legend .mod { width: 20px; height: 18px; }
+.dialog.wide { max-width: 760px; }
+.catalog-edit-head { display: flex; flex-wrap: wrap; align-items: center; justify-content: space-between; gap: 10px; }
+.edit-grid { display: grid; grid-template-columns: repeat(auto-fit, minmax(min(100%, 340px), 1fr)); gap: 14px; }
+.toggles { display: flex; flex-wrap: wrap; gap: 8px; }
+.tog { display: inline-flex; align-items: center; gap: 8px; min-height: 44px; padding: 0 12px; border-radius: 8px; border: 1px dashed var(--line-3); background: transparent; color: var(--muted); font: 500 13px var(--sans); cursor: pointer; }
+.tog:hover { color: var(--text); border-color: var(--text-2); }
+.tog[aria-pressed="true"] { border: 1px solid #8a5a32; background: var(--accent-bg); color: var(--accent-text); }
+.det { width: 7px; height: 7px; border-radius: 50%; background: var(--good); display: inline-block; }
+.det-legend { display: inline-flex; align-items: center; gap: 6px; }
+.hint-row { display: flex; flex-wrap: wrap; justify-content: space-between; gap: 12px; }
 /* Erwarteter Speicher rechts in einer Spalte fester Breite, damit die Werte untereinander stehen */
 .model-picker .size, .model-list .size { margin-left: 0; min-width: 7.5rem; text-align: right; }
 .toolbar { display: flex; flex-wrap: wrap; gap: 12px; align-items: center; }
@@ -334,6 +365,10 @@ input[type=date].field, input[type=time].field, input[type=datetime-local].field
 .ev.exclusive, .swatch.ev-exclusive { background: rgba(180,140,240,.16); border: 1px solid rgba(180,140,240,.55); color: #e3d6fb; }
 .ev.window, .swatch.ev-window { background: rgba(79,209,197,.12); border: 1px solid rgba(79,209,197,.5); color: #b8f0ea; }
 .toolbar .legend { margin-left: auto; }
+
+/* Blätterleiste unter langen Listen */
+.pager { display: flex; flex-wrap: wrap; align-items: center; justify-content: center; gap: 12px; margin-top: 12px; }
+.pager[hidden] { display: none; }
 
 /* Ein Feld über zwei Spalten, sobald es zwei gibt */
 @media (min-width: 560px) { .fields .wide { grid-column: span 2; } }
@@ -419,6 +454,8 @@ button.chip { border: 0; cursor: pointer; font: inherit; }
 [data-theme="light"] .notice.ok { border-color: #b9dbb5; }
 [data-theme="light"] .notice.warn { border-color: #f3c79f; background: #fdf1e4; }
 [data-theme="light"] .day[aria-pressed="true"] { border-color: #e8a873; }
+[data-theme="light"] .fchip[aria-pressed="true"], [data-theme="light"] .tog[aria-pressed="true"] { border-color: #e8a873; }
+[data-theme="light"] .mod.off { color: var(--line-3); }
 [data-theme="light"] input[type=date].field, [data-theme="light"] input[type=time].field,
 [data-theme="light"] input[type=datetime-local].field { color-scheme: light; }
 [data-theme="light"] .cal-col { background-image: repeating-linear-gradient(to bottom, transparent 0 43px, var(--line) 43px 44px); }

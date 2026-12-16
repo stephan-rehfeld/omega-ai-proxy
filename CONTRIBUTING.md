@@ -32,6 +32,14 @@ tests/multispark/start.sh --demo && tests/multispark/demo.sh
 cd tests/ui && npm install && npm test
 ```
 
+`tools/coverage.sh` lässt Unit- und Systemtests mit instrumentierten Binaries laufen und zeigt die
+Abdeckung je Datei für Unit, System und beides zusammen; die nicht abgedeckten Zeilen stehen danach
+in `target/coverage/uncovered-*.txt`, ein HTML-Bericht in `target/coverage/html`. Braucht
+`cargo install cargo-llvm-cov` und dieselben Voraussetzungen wie die Systemtests; der volle Lauf
+dauert gut eine halbe Stunde, `tools/coverage.sh system api auth` nur die genannten Tests.
+Zeilen mit `l!(` in einem `tracing`-Makro zählt llvm-cov als nicht ausgeführt, auch wenn sie
+laufen; sie sind keine Lücke.
+
 ### Vor einem Pull Request
 
 - `cargo fmt` und `cargo clippy --all-targets` ohne Warnungen.
@@ -105,6 +113,14 @@ the demo environment:
 tests/multispark/start.sh --demo && tests/multispark/demo.sh
 cd tests/ui && npm install && npm test
 ```
+
+`tools/coverage.sh` runs unit and system tests with instrumented binaries and shows the coverage
+per file for unit, system and both together; the uncovered lines are then in
+`target/coverage/uncovered-*.txt`, an HTML report in `target/coverage/html`. Needs
+`cargo install cargo-llvm-cov` and the same prerequisites as the system tests; the full run takes
+a good half hour, `tools/coverage.sh system api auth` only the named tests.
+Lines with `l!(` inside a `tracing` macro are counted as not executed by llvm-cov even when they
+run; they are not a gap.
 
 ### Before a pull request
 

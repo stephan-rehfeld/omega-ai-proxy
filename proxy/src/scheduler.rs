@@ -72,6 +72,8 @@ struct Slot {
 struct Memory {
     /// Frei laut Agent (siehe [`engines::AgentMemory::free_mb`])
     free_mb: u64,
+    /// Gesamt laut Agent; daran zeigt sich ein Modell, das nie passt
+    total_mb: u64,
     /// Die Karten einzeln, für die Anzeige; leer bei Unified Memory und älteren Agenten
     gpus: Vec<engines::GpuMemory>,
     at: Instant,
@@ -84,6 +86,9 @@ const LOCATE_RECONCILE_PAUSE: Duration = Duration::from_secs(10);
 /// So oft in Folge darf die Liste der geladenen Modelle scheitern, bevor der Abgleich die
 /// Modelle der Engine für entladen hält; ein einzelner Fehler ist eher eine langsame Antwort
 const LIST_FAILURES_BEFORE_CLEAR: u32 = 3;
+/// Abstand der Nachfragen beim Agenten, solange vor dem Laden zu wenig Speicher frei ist; in
+/// den Tests kurz
+const FREE_MEMORY_RETRY: Duration = Duration::from_millis(if cfg!(test) { 25 } else { 500 });
 
 #[derive(Default)]
 struct Inner {
@@ -324,6 +329,7 @@ impl Scheduler {
                     node,
                     Memory {
                         free_mb: m.free_mb(),
+                        total_mb: m.total_mb,
                         gpus: m.gpus,
                         at: Instant::now(),
                     },
@@ -728,15 +734,32 @@ impl Scheduler {
                 .get(&key)
                 .is_some_and(|s| s.state == SlotState::Loaded);
             if tokio::time::Instant::now() >= deadline && !ready {
-                // Lag es an den Karten der Instanz, sagt die Meldung, welcher wie viel fehlt
-                let missing = {
+                // Lag es an den Karten der Instanz, sagt die Meldung, welcher wie viel fehlt. Passt
+                // das Modell selbst auf einen leeren Rechner nie, liegt es an der Speicherangabe;
+                // das gehört ins Audit-Log, nicht nur in die Antwort an den Client
+                let (missing, never) = {
                     let inner = self.lock();
                     let need = inner
                         .slots
                         .get(&key)
                         .map_or_else(|| self.estimate_mb(&inner, &key), |s| s.mb);
-                    self.card_missing(&inner, &key, need)
+                    (
+                        self.card_missing(&inner, &key, need),
+                        self.never_fits(&inner, &key, need),
+                    )
                 };
+                if let Some(reason) = never {
+                    let detail = crate::l!(
+                        "{} ({}) auf {}: {reason}; Anfrage nach {} s Wartezeit abgelehnt. Speicherangabe des Modells prüfen (memory_mb in agent.toml bzw. model_memory_mb)",
+                        "{} ({}) on {}: {reason}; request rejected after waiting {} s. Check the memory setting of the model (memory_mb in agent.toml or model_memory_mb)",
+                        key.model,
+                        key.engine.as_str(),
+                        self.nodes[key.node].name,
+                        self.cfg.max_wait_secs
+                    );
+                    tracing::warn!("{detail}");
+                    self.audit("model.too_large", &detail);
+                }
                 if !missing.is_empty() {
                     return Err(SchedError::CardsFull(key.model.clone(), missing));
                 }
@@ -790,6 +813,38 @@ impl Scheduler {
             return BTreeMap::new();
         };
         card_shortfall(&cards, need, &m.gpus, &self.loading_on_cards(inner, key))
+    }
+
+    /// Warum das Modell auch auf einem leeren Rechner nie geladen würde, laut der letzten Meldung
+    /// des Agenten: Sein Bedarf samt `min_free_mb` übersteigt den Speicher des Rechners, oder sein
+    /// Teil je Karte eine seiner Karten. `None`, wenn es passen kann oder der Agent nichts meldet.
+    fn never_fits(&self, inner: &Inner, key: &ModelKey, need: u64) -> Option<String> {
+        let m = inner.memory.get(&key.node)?;
+        let cards = self.instance_gpus(inner, key);
+        if !cards.is_empty() {
+            let share = need.div_ceil(cards.len() as u64);
+            let small: Vec<String> = cards
+                .iter()
+                .filter_map(|card| m.gpus.iter().find(|g| g.index == *card))
+                .filter(|g| g.total_mb < share)
+                .map(|g| crate::l!("Karte {} ({} MB)", "card {} ({} MB)", g.index, g.total_mb))
+                .collect();
+            if !small.is_empty() {
+                return Some(crate::l!(
+                    "braucht {share} MB je Karte, zu klein: {}",
+                    "needs {share} MB per card, too small: {}",
+                    small.join(", ")
+                ));
+            }
+        }
+        let min_free = self.cfg.min_free_mb;
+        (need + min_free > m.total_mb).then(|| {
+            crate::l!(
+                "braucht {need} MB und lässt min_free_mb {min_free} MB frei, der Rechner hat aber nur {} MB",
+                "needs {need} MB and leaves min_free_mb {min_free} MB free, but the machine has only {} MB",
+                m.total_mb
+            )
+        })
     }
 
     fn plan(&self, inner: &mut Inner, key: &ModelKey, override_pins: bool) -> Action {
@@ -1004,7 +1059,7 @@ impl Scheduler {
             if ready.is_err() || !too_full(before.as_ref()) {
                 break;
             }
-            tokio::time::sleep(Duration::from_millis(500)).await;
+            tokio::time::sleep(FREE_MEMORY_RETRY).await;
             before = agent_memory().await;
         }
         let started = Instant::now();
@@ -1017,7 +1072,11 @@ impl Scheduler {
                 let detail: Vec<String> = short(m)
                     .iter()
                     .map(|(card, missing)| {
-                        format!("Karte {card}: {} MB frei", share.saturating_sub(*missing))
+                        crate::l!(
+                            "Karte {card}: {} MB frei",
+                            "card {card}: {} MB free",
+                            share.saturating_sub(*missing)
+                        )
                     })
                     .collect();
                 Err(anyhow::anyhow!(crate::l!(
@@ -1648,11 +1707,15 @@ impl Scheduler {
                     format!("OLLAMA_HOST=127.0.0.1:{}", port(url)),
                     "OLLAMA_KEEP_ALIVE=-1".into(),
                     // Sonst lädt Ollama ein Modell neu, sobald eine Anfrage einen anderen Kontext will.
-                    "OLLAMA_CONTEXT_LENGTH=<Kontext, mit dem die Clients anfragen>".into(),
+                    crate::l!(
+                        "OLLAMA_CONTEXT_LENGTH=<Kontext, mit dem die Clients anfragen>",
+                        "OLLAMA_CONTEXT_LENGTH=<context the clients request>"
+                    ),
                     format!("OLLAMA_MAX_LOADED_MODELS={required}"),
                 ],
-                _ => vec![format!(
+                _ => vec![crate::l!(
                     "llama-server --host 127.0.0.1 --port {} --models-dir <Modellverzeichnis> --no-models-autoload --models-max {required}",
+                    "llama-server --host 127.0.0.1 --port {} --models-dir <model directory> --no-models-autoload --models-max {required}",
                     port(url)
                 )],
             };
@@ -1660,6 +1723,19 @@ impl Scheduler {
             report.push((engine, settings, issues));
         }
         report
+    }
+
+    /// Ob das Modell auf dem Rechner geladen ist und Anfragen beantwortet
+    pub fn is_loaded(&self, node: usize, engine: Engine, model: &str) -> bool {
+        let key = ModelKey {
+            node,
+            engine,
+            model: normalize_model(engine, model),
+        };
+        self.lock()
+            .slots
+            .get(&key)
+            .is_some_and(|s| matches!(s.state, SlotState::Loaded))
     }
 
     pub fn node_index(&self, name: &str) -> Option<usize> {
@@ -2460,21 +2536,58 @@ mod tests {
     }
 
     /// Eine nachgebaute DGX Spark: Agent mit einer vLLM-Instanz und Ollama unter derselben
-    /// Adresse. Sie schreibt mit, was in welcher Reihenfolge geladen wurde und wie weit vLLM
-    /// beim Laden von Ollama war.
+    /// Adresse, auf Wunsch auch llama-server. Sie schreibt mit, was in welcher Reihenfolge
+    /// geladen wurde und wie weit vLLM beim Laden von Ollama war.
     #[derive(Default)]
     struct Spark {
         /// Seit wann die Instanz startet; None: gestoppt
         vllm_since: Option<Instant>,
         /// So lange braucht ihr Start; None: wird nie bereit
         vllm_takes: Option<Duration>,
+        /// Zustand, den der Agent statt des berechneten meldet (z. B. "stopping")
+        vllm_state: Option<&'static str>,
+        /// Karten der Instanz laut Agent
+        vllm_gpus: Vec<u32>,
+        /// Der Agent kann die Instanz nicht beenden
+        vllm_stop_fails: bool,
         startup_timeout_secs: u64,
         ollama_loaded: bool,
+        /// Größe des geladenen Modells laut /api/ps; None: 10000 MB
+        ollama_size_mb: Option<u64>,
+        /// Ollama hält das Modell nur befristet
+        ollama_temporary: bool,
+        /// Entladen meldet einen Fehler; mit `ollama_unload_still_unloads` ist das Modell
+        /// trotzdem weg
+        ollama_unload_fails: bool,
+        ollama_unload_still_unloads: bool,
+        /// keep_alive -1 für ein geladenes Modell scheitert
+        ollama_keep_fails: bool,
+        /// /api/tags und /api/ps antworten mit 500
+        ollama_down: bool,
+        /// Nur /api/ps antwortet mit 500
+        ollama_ps_fails: bool,
+        /// So lange braucht /api/ps
+        ollama_ps_delay: Duration,
+        /// Modelle von llama-server mit Status ("loaded", "unloaded")
+        llama_models: Vec<(&'static str, &'static str)>,
+        /// Antwort von /props; None: 404
+        llama_props: Option<Value>,
+        /// Speicher, den andere Prozesse belegen
+        extra_used_mb: u64,
+        /// Nur für so viele Abfragen des Speichers; None: immer
+        extra_used_for: Option<u32>,
+        /// Karten laut Agent: gesamt und belegt in MB
+        gpus: Vec<(u64, u64)>,
+        /// Speicher des Rechners laut Agent; None: 128000 MB
+        total_mb: Option<u64>,
         log: Vec<String>,
     }
 
     impl Spark {
         fn vllm_state(&self) -> &'static str {
+            if let Some(state) = self.vllm_state {
+                return state;
+            }
             match (self.vllm_since, self.vllm_takes) {
                 (None, _) => "stopped",
                 (Some(since), Some(takes)) if since.elapsed() >= takes => "running",
@@ -2489,14 +2602,25 @@ mod tests {
         use axum::{
             Json, Router,
             extract::State,
+            http::StatusCode,
             routing::{get, post},
         };
+        type Reply = (StatusCode, Json<Value>);
+        fn ok(v: Value) -> Reply {
+            (StatusCode::OK, Json(v))
+        }
+        fn broken() -> Reply {
+            (
+                StatusCode::INTERNAL_SERVER_ERROR,
+                Json(json!({ "error": "kaputt" })),
+            )
+        }
         let shared: Shared = Arc::new(Mutex::new(spark));
         let app = Router::new()
             .route(
                 "/v1/memory",
                 get(|State(s): State<Shared>| async move {
-                    let s = s.lock().unwrap();
+                    let mut s = s.lock().unwrap();
                     // vLLM belegt seinen Speicher erst gegen Ende des Starts
                     let vllm = if s.vllm_state() == "running" {
                         100_000
@@ -2504,7 +2628,30 @@ mod tests {
                         0
                     };
                     let ollama = if s.ollama_loaded { 10_000 } else { 0 };
-                    Json(json!({ "total_mb": 128_000, "used_mb": 2000 + vllm + ollama }))
+                    let extra = match s.extra_used_for {
+                        Some(0) => 0,
+                        Some(n) => {
+                            s.extra_used_for = Some(n - 1);
+                            s.extra_used_mb
+                        }
+                        None => s.extra_used_mb,
+                    };
+                    if extra > 0 {
+                        s.log.push("memory full".into());
+                    }
+                    let gpus: Vec<Value> = s
+                        .gpus
+                        .iter()
+                        .enumerate()
+                        .map(|(i, (total, used))| {
+                            json!({ "index": i, "name": "GPU", "total_mb": total, "used_mb": used })
+                        })
+                        .collect();
+                    Json(json!({
+                        "total_mb": s.total_mb.unwrap_or(128_000),
+                        "used_mb": 2000 + vllm + ollama + extra,
+                        "gpus": gpus,
+                    }))
                 }),
             )
             .route(
@@ -2515,6 +2662,7 @@ mod tests {
                         "name": "qwen", "port": 1, "memory_mb": 100_000,
                         "state": s.vllm_state(),
                         "startup_timeout_secs": s.startup_timeout_secs,
+                        "gpus": s.vllm_gpus,
                     }]))
                 }),
             )
@@ -2531,29 +2679,48 @@ mod tests {
                 "/v1/vllm/stop",
                 post(|State(s): State<Shared>| async move {
                     let mut s = s.lock().unwrap();
+                    if s.vllm_stop_fails {
+                        s.log.push("vllm stop failed".into());
+                        return broken();
+                    }
                     s.vllm_since = None;
                     s.log.push("vllm stop".into());
-                    Json(json!({}))
+                    ok(json!({}))
                 }),
             )
             .route(
                 "/api/tags",
-                get(|| async {
-                    Json(json!({ "models": [{ "name": "gpt-oss:20b", "size": 8000u64 << 20 }] }))
+                get(|State(s): State<Shared>| async move {
+                    if s.lock().unwrap().ollama_down {
+                        return broken();
+                    }
+                    ok(json!({ "models": [{ "name": "gpt-oss:20b", "size": 8000u64 << 20 }] }))
                 }),
             )
             .route(
                 "/api/ps",
                 get(|State(s): State<Shared>| async move {
-                    let loaded = s.lock().unwrap().ollama_loaded;
-                    let models: Vec<Value> = loaded
+                    let delay = s.lock().unwrap().ollama_ps_delay;
+                    tokio::time::sleep(delay).await;
+                    let s = s.lock().unwrap();
+                    if s.ollama_down || s.ollama_ps_fails {
+                        return broken();
+                    }
+                    let expires = if s.ollama_temporary {
+                        "2030-01-01T00:00:00Z"
+                    } else {
+                        "2318-01-01T00:00:00Z"
+                    };
+                    let size = s.ollama_size_mb.unwrap_or(10_000);
+                    let models: Vec<Value> = s
+                        .ollama_loaded
                         .then(|| {
-                            json!({ "name": "gpt-oss:20b", "size": 10_000u64 << 20,
-                                    "expires_at": "2318-01-01T00:00:00Z" })
+                            json!({ "name": "gpt-oss:20b", "size": size << 20,
+                                    "expires_at": expires })
                         })
                         .into_iter()
                         .collect();
-                    Json(json!({ "models": models }))
+                    ok(json!({ "models": models }))
                 }),
             )
             .route(
@@ -2562,15 +2729,50 @@ mod tests {
                     |State(s): State<Shared>, Json(body): Json<Value>| async move {
                         let mut s = s.lock().unwrap();
                         if body["keep_alive"] == json!(0) {
+                            if s.ollama_unload_fails {
+                                if s.ollama_unload_still_unloads {
+                                    s.ollama_loaded = false;
+                                }
+                                s.log.push("ollama unload failed".into());
+                                return broken();
+                            }
                             s.ollama_loaded = false;
+                            s.log.push("ollama unload".into());
                         } else if !s.ollama_loaded {
                             let vllm = s.vllm_state();
                             s.log.push(format!("ollama load (vllm {vllm})"));
                             s.ollama_loaded = true;
+                        } else {
+                            // keep_alive -1 für ein schon geladenes Modell
+                            s.log.push("ollama keep".into());
+                            if s.ollama_keep_fails {
+                                return broken();
+                            }
                         }
-                        Json(json!({}))
+                        ok(json!({}))
                     },
                 ),
+            )
+            .route(
+                "/models",
+                get(|State(s): State<Shared>| async move {
+                    let s = s.lock().unwrap();
+                    let data: Vec<Value> = s
+                        .llama_models
+                        .iter()
+                        .map(|(id, status)| json!({ "id": id, "status": { "value": status } }))
+                        .collect();
+                    Json(json!({ "data": data }))
+                }),
+            )
+            .route(
+                "/props",
+                get(|State(s): State<Shared>| async move {
+                    match &s.lock().unwrap().llama_props {
+                        Some(props) => ok(props.clone()),
+                        None => (StatusCode::NOT_FOUND, Json(json!({}))),
+                    }
+                }),
             )
             .with_state(shared.clone());
         let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
@@ -2601,6 +2803,17 @@ mod tests {
         Scheduler::new(vec![node], cfg, Arc::new(Db::open(":memory:").unwrap())).unwrap()
     }
 
+    /// Kurze Fristen: Anfragen warten höchstens `max_wait_secs`, Modelle dürfen sofort weichen
+    fn quick_scheduler(node: NodeConfig, max_wait_secs: u64) -> Arc<Scheduler> {
+        let cfg = SchedulerConfig {
+            load_timeout_secs: 1,
+            max_wait_secs,
+            min_resident_secs: 0,
+            ..Default::default()
+        };
+        Scheduler::new(vec![node], cfg, Arc::new(Db::open(":memory:").unwrap())).unwrap()
+    }
+
     async fn use_model(sched: &Arc<Scheduler>, engine: Engine, model: &str) -> Result<(), String> {
         let key = sched
             .locate(engine, model, false)
@@ -2615,6 +2828,97 @@ mod tests {
 
     fn log(spark: &Shared) -> Vec<String> {
         spark.lock().unwrap().log.clone()
+    }
+
+    fn key(engine: Engine, model: &str) -> ModelKey {
+        ModelKey {
+            node: 0,
+            engine,
+            model: model.into(),
+        }
+    }
+
+    /// Modelle des ersten Rechners laut Statusseite: Name und Zustand
+    fn models(sched: &Scheduler) -> Vec<(String, String)> {
+        let snapshot = sched.snapshot();
+        let mut models: Vec<(String, String)> = snapshot["nodes"][0]["models"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .map(|m| {
+                (
+                    m["model"].as_str().unwrap().to_string(),
+                    m["state"].as_str().unwrap().to_string(),
+                )
+            })
+            .collect();
+        models.sort();
+        models
+    }
+
+    fn events(sched: &Scheduler) -> Vec<String> {
+        sched.snapshot()["nodes"][0]["events"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .map(|e| e["message"].as_str().unwrap().to_string())
+            .collect()
+    }
+
+    fn audits(sched: &Scheduler) -> Vec<(String, String)> {
+        sched
+            .db
+            .audit_log(100)
+            .unwrap()
+            .into_iter()
+            .map(|(_, _, action, detail)| (action, detail))
+            .collect()
+    }
+
+    /// Wartet höchstens drei Sekunden, bis die Bedingung gilt
+    async fn eventually(mut cond: impl FnMut() -> bool) -> bool {
+        for _ in 0..60 {
+            if cond() {
+                return true;
+            }
+            tokio::time::sleep(Duration::from_millis(50)).await;
+        }
+        cond()
+    }
+
+    /// Schreibt die Logs des Scheduler mit. Die Tests laufen je auf einem eigenen Thread mit
+    /// einer Laufzeit auf diesem Thread; die Aufzeichnung gilt deshalb nur für den eigenen Test.
+    #[derive(Clone, Default)]
+    struct Logs(Arc<Mutex<Vec<u8>>>);
+
+    impl std::io::Write for Logs {
+        fn write(&mut self, buf: &[u8]) -> std::io::Result<usize> {
+            self.0.lock().unwrap().extend_from_slice(buf);
+            Ok(buf.len())
+        }
+
+        fn flush(&mut self) -> std::io::Result<()> {
+            Ok(())
+        }
+    }
+
+    impl Logs {
+        /// Ob eine Meldung in einer der beiden Sprachen geschrieben wurde
+        fn has(&self, de: &str, en: &str) -> bool {
+            let text = String::from_utf8_lossy(&self.0.lock().unwrap()).to_string();
+            text.contains(de) || text.contains(en)
+        }
+    }
+
+    fn capture_logs() -> (Logs, tracing::subscriber::DefaultGuard) {
+        let logs = Logs::default();
+        let writer = logs.clone();
+        let subscriber = tracing_subscriber::fmt()
+            .with_env_filter(tracing_subscriber::EnvFilter::new("omega_proxy=debug"))
+            .with_ansi(false)
+            .with_writer(move || writer.clone())
+            .finish();
+        (logs, tracing::subscriber::set_default(subscriber))
     }
 
     #[tokio::test]
@@ -2643,6 +2947,7 @@ mod tests {
     #[tokio::test]
     async fn failed_start_is_stopped_before_the_next_load() {
         // Gibt der Proxy auf, muss die Instanz beendet sein, bevor ein anderes Modell lädt
+        let (logs, _guard) = capture_logs();
         let (node, spark) = fake_spark(Spark {
             vllm_takes: None,
             startup_timeout_secs: 1,
@@ -2663,12 +2968,14 @@ mod tests {
             log(&spark),
             ["vllm start", "vllm stop", "ollama load (vllm stopped)"]
         );
+        assert!(logs.has("Laden von qwen abgebrochen", "loading qwen aborted"));
     }
 
     #[tokio::test]
     async fn ollama_waits_for_a_start_the_proxy_only_adopted() {
         // Die Instanz startete schon, bevor der Proxy sie kannte (etwa bei seinem Neustart):
         // Niemand hält dafür die Lade-Sperre, trotzdem darf daneben nichts laden.
+        let (logs, _guard) = capture_logs();
         let (node, spark) = fake_spark(Spark {
             vllm_since: Some(Instant::now()),
             vllm_takes: Some(Duration::from_secs(3)),
@@ -2692,5 +2999,877 @@ mod tests {
             .unwrap();
         reconciler.abort();
         assert_eq!(log(&spark), ["ollama load (vllm running)"]);
+        assert!(logs.has(
+            "gpt-oss:20b wartet, bis qwen (vllm) fertig geladen ist",
+            "gpt-oss:20b waits until qwen (vllm) has finished loading"
+        ));
+        assert!(logs.has("qwen ist jetzt bereit", "qwen is ready now"));
+    }
+
+    #[test]
+    fn configured_memory_is_the_budget_without_asking_an_agent() {
+        let (logs, _guard) = capture_logs();
+        let node = NodeConfig {
+            name: "mac".into(),
+            memory_total_mb: Some(64_000),
+            memory_reserve_mb: 4000,
+            agent: None,
+            ollama: None,
+            llamacpp: None,
+            model_memory_mb: HashMap::new(),
+        };
+        let sched = spark_scheduler(node);
+        assert_eq!(sched.budget(0), Some(60_000));
+        assert!(logs.has("mac: 60000 MB", "mac: 60000 MB"));
+    }
+
+    #[tokio::test]
+    async fn required_slots_without_catalog_or_known_memory() {
+        let (node, _spark) = fake_spark(Spark::default()).await;
+        let sched = spark_scheduler(node);
+        // Ohne Katalog: ein Platz
+        let report = sched.engine_report(0);
+        assert!(
+            report[0]
+                .1
+                .contains(&"OLLAMA_MAX_LOADED_MODELS=1".to_string())
+        );
+        // Katalog ohne bekannten Speicher: so viele, wie angeboten werden
+        let models = ["a", "b", "c"].map(|m| {
+            (
+                m.to_string(),
+                Available {
+                    name: m.into(),
+                    file_mb: None,
+                    reserved_mb: None,
+                    url: None,
+                    gpus: Vec::new(),
+                    startup_secs: None,
+                },
+            )
+        });
+        sched
+            .lock()
+            .catalog
+            .insert((0, Engine::Ollama), HashMap::from(models));
+        assert_eq!(sched.required_slots(0, Engine::Ollama), 3);
+    }
+
+    #[tokio::test]
+    async fn card_check_counts_instances_loading_on_the_same_cards() {
+        let (node, _spark) = fake_spark(Spark::default()).await;
+        let sched = spark_scheduler(node);
+        let instance = |gpus: Vec<u32>| Available {
+            name: String::new(),
+            file_mb: None,
+            reserved_mb: Some(20_000),
+            url: None,
+            gpus,
+            startup_secs: None,
+        };
+        let (a, b) = (key(Engine::Vllm, "a"), key(Engine::Vllm, "b"));
+        let mut inner = sched.lock();
+        inner.catalog.insert(
+            (0, Engine::Vllm),
+            HashMap::from([
+                ("a".to_string(), instance(vec![0])),
+                ("b".to_string(), instance(vec![0])),
+            ]),
+        );
+        let gpu = engines::GpuMemory {
+            index: 0,
+            name: "GPU".into(),
+            total_mb: 80_000,
+            used_mb: 30_000,
+        };
+        // Ohne Meldung des Agenten lässt sich nichts prüfen
+        assert!(sched.card_missing(&inner, &b, 20_000).is_empty());
+        inner.memory.insert(
+            0,
+            Memory {
+                free_mb: 50_000,
+                total_mb: 80_000,
+                gpus: vec![gpu.clone()],
+                at: Instant::now(),
+            },
+        );
+        assert!(sched.card_missing(&inner, &b, 20_000).is_empty());
+        // a lädt gerade auf Karte 0; der Agent zählt dessen 40 GB noch nicht
+        let now = Instant::now();
+        inner.slots.insert(
+            a,
+            Slot {
+                state: SlotState::Loading,
+                mb: 40_000,
+                reported_mb: None,
+                in_flight: 0,
+                loaded_at: now,
+                last_used: now,
+                adopted: false,
+            },
+        );
+        assert_eq!(
+            sched.card_missing(&inner, &b, 20_000),
+            BTreeMap::from([(0, 10_000)])
+        );
+        // Eine veraltete Meldung zählt nicht
+        inner.memory.get_mut(&0).unwrap().at = now - MEMORY_MAX_AGE - Duration::from_secs(1);
+        assert!(sched.card_missing(&inner, &b, 20_000).is_empty());
+    }
+
+    #[tokio::test]
+    async fn node_taken_out_by_hand_refuses_requests_and_unloads() {
+        let (logs, _guard) = capture_logs();
+        let (node, spark) = fake_spark(Spark::default()).await;
+        let sched = spark_scheduler(node);
+        use_model(&sched, Engine::Ollama, "gpt-oss:20b")
+            .await
+            .unwrap();
+        // Ohne Grund: der Grund nennt, wer ihn herausgenommen hat
+        sched.db.pool_out("alice", "spark", "").unwrap();
+        sched.apply_schedule().await;
+        assert!(sched.is_out_of_pool(0));
+        let pool = &sched.snapshot()["nodes"][0]["out_of_pool"];
+        assert_eq!(pool["manual"], json!(true));
+        assert!(pool["reason"].as_str().unwrap().contains("alice"), "{pool}");
+        // Das ungenutzte Modell wird entladen
+        assert!(eventually(|| log(&spark).contains(&"ollama unload".to_string())).await);
+        assert!(eventually(|| models(&sched).is_empty()).await);
+        // Eine Anfrage, die den Rechner schon gewählt hat, erfährt den Grund
+        let err = sched
+            .acquire(key(Engine::Ollama, "gpt-oss:20b"), false)
+            .await
+            .err()
+            .unwrap();
+        match err {
+            SchedError::OutOfPool(m) => assert!(m.contains("alice") && m.contains("spark"), "{m}"),
+            other => panic!("{other}"),
+        }
+        assert!(matches!(
+            sched.locate(Engine::Ollama, "gpt-oss:20b", false).await,
+            Err(SchedError::OutOfPool(_))
+        ));
+        // Von Hand zurück: kein Audit-Eintrag zur Wartung. Ein Eintrag für einen Rechner, den es
+        // nicht (mehr) gibt, ändert nichts.
+        sched.db.pool_in("alice", "spark").unwrap();
+        sched.db.pool_out("alice", "alt", "").unwrap();
+        sched.apply_schedule().await;
+        assert!(!sched.is_out_of_pool(0));
+        assert!(sched.lock().out_of_pool.is_empty());
+        assert!(logs.has("spark: wieder im Pool", "spark: back in the pool"));
+        assert!(
+            !audits(&sched)
+                .iter()
+                .any(|(a, _)| a.starts_with("maintenance"))
+        );
+    }
+
+    fn entry(kind: Kind) -> Entry {
+        Entry {
+            id: 0,
+            kind,
+            time: Default::default(),
+            note: String::new(),
+            created_by: None,
+        }
+    }
+
+    #[tokio::test]
+    async fn maintenance_takes_the_node_out_and_back_with_audit() {
+        let (node, _spark) = fake_spark(Spark::default()).await;
+        let sched = spark_scheduler(node);
+        let id = sched
+            .db
+            .add_schedule(
+                "alice",
+                &entry(Kind::Maintenance {
+                    node: "spark".into(),
+                }),
+            )
+            .unwrap();
+        sched.apply_schedule().await;
+        let pool = &sched.snapshot()["nodes"][0]["out_of_pool"];
+        assert_eq!(pool["manual"], json!(false));
+        assert_eq!(
+            pool["reason"].as_str().unwrap(),
+            crate::tr!("pool.reason_maintenance")
+        );
+        assert!(audits(&sched).iter().any(|(a, _)| a == "maintenance.start"));
+        sched.db.remove_schedule("alice", id).unwrap();
+        sched.apply_schedule().await;
+        assert!(!sched.is_out_of_pool(0));
+        assert!(audits(&sched).iter().any(|(a, _)| a == "maintenance.end"));
+    }
+
+    #[tokio::test]
+    async fn unreadable_schedule_keeps_the_last_state() {
+        let (logs, _guard) = capture_logs();
+        let (node, _spark) = fake_spark(Spark::default()).await;
+        let sched = spark_scheduler(node);
+        sched
+            .db
+            .add_schedule(
+                "alice",
+                &entry(Kind::Maintenance {
+                    node: "spark".into(),
+                }),
+            )
+            .unwrap();
+        sched.apply_schedule().await;
+        assert!(sched.is_out_of_pool(0));
+        sched
+            .db
+            .conn()
+            .execute_batch("DROP TABLE schedule")
+            .unwrap();
+        sched.apply_schedule().await;
+        assert!(sched.is_out_of_pool(0));
+        assert!(logs.has("Zeitplan nicht lesbar", "schedule not readable"));
+    }
+
+    #[tokio::test]
+    async fn unreadable_pool_list_still_applies_maintenance() {
+        let (logs, _guard) = capture_logs();
+        let (node, _spark) = fake_spark(Spark::default()).await;
+        let sched = spark_scheduler(node);
+        sched
+            .db
+            .add_schedule(
+                "alice",
+                &entry(Kind::Maintenance {
+                    node: "spark".into(),
+                }),
+            )
+            .unwrap();
+        sched
+            .db
+            .conn()
+            .execute_batch("DROP TABLE pool_out")
+            .unwrap();
+        sched.apply_schedule().await;
+        assert!(sched.is_out_of_pool(0));
+        assert!(logs.has("Pool nicht lesbar", "pool not readable"));
+    }
+
+    #[tokio::test]
+    async fn pin_on_an_unknown_node_is_ignored() {
+        let (logs, _guard) = capture_logs();
+        let (node, _spark) = fake_spark(Spark::default()).await;
+        let sched = spark_scheduler(node);
+        sched
+            .db
+            .add_schedule(
+                "alice",
+                &entry(Kind::Pin {
+                    node: "nirgendwo".into(),
+                    engine: "ollama".into(),
+                    model: "gpt-oss:20b".into(),
+                }),
+            )
+            .unwrap();
+        sched.apply_schedule().await;
+        assert!(sched.lock().pinned.is_empty());
+        assert!(sched.lock().pin_loading.is_empty());
+        assert!(logs.has("auf nirgendwo unbekannt", "unknown on nirgendwo"));
+    }
+
+    #[tokio::test]
+    async fn pin_without_known_memory_is_not_loaded_and_audited() {
+        let (logs, _guard) = capture_logs();
+        // Kein Agent erreichbar: Der Speicher bleibt unbekannt, nichts wird geladen
+        let url = "http://127.0.0.1:1".to_string();
+        let node = NodeConfig {
+            name: "spark".into(),
+            memory_total_mb: None,
+            memory_reserve_mb: 0,
+            agent: Some(crate::config::AgentConfig {
+                url: url.clone(),
+                token: "t".into(),
+            }),
+            ollama: Some(crate::config::EngineConfig { url }),
+            llamacpp: None,
+            model_memory_mb: HashMap::new(),
+        };
+        let sched = quick_scheduler(node, 1);
+        sched.reconcile().await;
+        assert_eq!(sched.budget(0), None);
+        assert!(logs.has("Agent nicht erreichbar", "agent not reachable"));
+        let id = sched
+            .db
+            .add_schedule(
+                "alice",
+                &entry(Kind::Pin {
+                    node: "spark".into(),
+                    engine: "ollama".into(),
+                    model: "gpt-oss:20b".into(),
+                }),
+            )
+            .unwrap();
+        sched.apply_schedule().await;
+        assert!(
+            sched
+                .lock()
+                .pinned
+                .contains(&key(Engine::Ollama, "gpt-oss:20b"))
+        );
+        assert!(logs.has("ist jetzt gepinnt", "is pinned now"));
+        assert!(eventually(|| audits(&sched).iter().any(|(a, _)| a == "pin.load_failed")).await);
+        assert!(models(&sched).is_empty());
+        // Der Versuch ist beendet; der nächste kommt erst nach der Pause
+        assert!(sched.lock().pin_loading.is_empty());
+        assert!(logs.has(
+            "Speicher beim Agenten nicht abrufbar",
+            "memory not available from the agent"
+        ));
+        sched.db.remove_schedule("alice", id).unwrap();
+        sched.apply_schedule().await;
+        assert!(sched.lock().pinned.is_empty());
+        assert!(logs.has("ist nicht mehr gepinnt", "is no longer pinned"));
+    }
+
+    #[tokio::test]
+    async fn failed_unload_keeps_the_victim_and_the_request_times_out() {
+        let (logs, _guard) = capture_logs();
+        let (mut node, spark) = fake_spark(Spark::default()).await;
+        // 108 GB Budget: gpt-oss und qwen passen nicht zusammen
+        node.memory_reserve_mb = 20_000;
+        let sched = quick_scheduler(node, 2);
+        use_model(&sched, Engine::Ollama, "gpt-oss:20b")
+            .await
+            .unwrap();
+        spark.lock().unwrap().ollama_unload_fails = true;
+        let err = use_model(&sched, Engine::Vllm, "qwen").await.unwrap_err();
+        assert!(err.contains("qwen"), "{err}");
+        let log = log(&spark);
+        assert!(log.contains(&"ollama unload failed".to_string()), "{log:?}");
+        assert!(!log.contains(&"vllm start".to_string()), "{log:?}");
+        // gpt-oss bleibt geladen und bedient weiter; qwen hat keine Reservierung mehr
+        assert_eq!(models(&sched), [("gpt-oss:20b".into(), "loaded".into())]);
+        assert!(logs.has(
+            "Entladen von gpt-oss:20b gescheitert",
+            "unloading gpt-oss:20b failed"
+        ));
+    }
+
+    #[tokio::test]
+    async fn unload_error_after_the_model_is_gone_counts_as_unloaded() {
+        let (logs, _guard) = capture_logs();
+        let (mut node, spark) = fake_spark(Spark {
+            vllm_takes: Some(Duration::ZERO),
+            startup_timeout_secs: 10,
+            ..Default::default()
+        })
+        .await;
+        node.memory_reserve_mb = 20_000;
+        let sched = quick_scheduler(node, 5);
+        use_model(&sched, Engine::Ollama, "gpt-oss:20b")
+            .await
+            .unwrap();
+        {
+            let mut s = spark.lock().unwrap();
+            s.ollama_unload_fails = true;
+            s.ollama_unload_still_unloads = true;
+        }
+        use_model(&sched, Engine::Vllm, "qwen").await.unwrap();
+        assert_eq!(
+            log(&spark),
+            [
+                "ollama load (vllm stopped)",
+                "ollama unload failed",
+                "vllm start"
+            ]
+        );
+        assert_eq!(models(&sched), [("qwen".into(), "loaded".into())]);
+        assert!(logs.has("trotz Fehler entladen", "unloaded despite an error"));
+    }
+
+    #[tokio::test]
+    async fn load_waits_until_the_agent_reports_enough_free_memory() {
+        let (node, spark) = fake_spark(Spark::default()).await;
+        let sched = spark_scheduler(node);
+        sched.reconcile().await;
+        // Nach der letzten Abfrage des Abgleichs belegt etwas anderes kurz fast alles; die
+        // Planung kennt das noch nicht, die letzte Prüfung vor dem Laden schon
+        {
+            let mut s = spark.lock().unwrap();
+            s.extra_used_mb = 120_000;
+            s.extra_used_for = Some(2);
+        }
+        use_model(&sched, Engine::Ollama, "gpt-oss:20b")
+            .await
+            .unwrap();
+        assert_eq!(
+            log(&spark),
+            ["memory full", "memory full", "ollama load (vllm stopped)"]
+        );
+    }
+
+    #[tokio::test]
+    async fn load_refuses_when_the_agent_reports_too_little_free_memory() {
+        let (logs, _guard) = capture_logs();
+        let (node, spark) = fake_spark(Spark::default()).await;
+        let sched = spark_scheduler(node);
+        sched.reconcile().await;
+        spark.lock().unwrap().extra_used_mb = 120_000;
+        let key = sched
+            .locate(Engine::Ollama, "gpt-oss:20b", false)
+            .await
+            .unwrap();
+        let err = sched.acquire(key, false).await.err().unwrap();
+        // 128000 − 2000 − 120000 frei; geschätzt 8000 MB × 1,2
+        match err {
+            SchedError::LoadFailed(m) => {
+                assert!(m.contains("6000 MB") && m.contains("9600 MB"), "{m}")
+            }
+            other => panic!("{other}"),
+        }
+        assert!(!log(&spark).iter().any(|l| l.starts_with("ollama load")));
+        assert!(models(&sched).is_empty());
+        assert!(audits(&sched).iter().any(|(a, _)| a == "model.load_failed"));
+        assert!(logs.has(
+            "Laden von gpt-oss:20b gescheitert",
+            "loading gpt-oss:20b failed"
+        ));
+    }
+
+    #[tokio::test]
+    async fn load_refuses_when_an_instance_card_lacks_memory() {
+        let (node, spark) = fake_spark(Spark {
+            vllm_gpus: vec![0, 1],
+            gpus: vec![(80_000, 0), (80_000, 0)],
+            startup_timeout_secs: 10,
+            ..Default::default()
+        })
+        .await;
+        let sched = spark_scheduler(node);
+        sched.reconcile().await;
+        // Nach der Abfrage des Abgleichs belegt etwas anderes Karte 1
+        spark.lock().unwrap().gpus[1].1 = 45_000;
+        let key = sched.locate(Engine::Vllm, "qwen", false).await.unwrap();
+        let err = sched.acquire(key, false).await.err().unwrap();
+        // 100 GB auf zwei Karten: je 50 GB; Karte 1 hat nur 35 GB frei
+        match err {
+            SchedError::LoadFailed(m) => assert!(
+                m.contains("Karte 1: 35000 MB frei") && m.contains("50000 MB"),
+                "{m}"
+            ),
+            other => panic!("{other}"),
+        }
+        assert!(!log(&spark).contains(&"vllm start".to_string()));
+    }
+
+    #[tokio::test]
+    async fn request_times_out_naming_the_cards_that_lack_memory() {
+        let (node, spark) = fake_spark(Spark {
+            vllm_gpus: vec![0, 1],
+            gpus: vec![(80_000, 0), (80_000, 45_000)],
+            startup_timeout_secs: 10,
+            ..Default::default()
+        })
+        .await;
+        let sched = quick_scheduler(node, 1);
+        let key = sched.locate(Engine::Vllm, "qwen", false).await.unwrap();
+        match sched.acquire(key, false).await.err().unwrap() {
+            SchedError::CardsFull(model, missing) => {
+                assert_eq!(model, "qwen");
+                assert_eq!(missing, BTreeMap::from([(1, 15_000)]));
+            }
+            other => panic!("{other}"),
+        }
+        assert!(log(&spark).is_empty());
+        // Belegt, aber groß genug: kein Fehler in der Konfiguration
+        assert!(!audits(&sched).iter().any(|(a, _)| a == "model.too_large"));
+    }
+
+    #[tokio::test]
+    async fn model_larger_than_its_cards_is_audited_when_the_request_is_rejected() {
+        let (node, spark) = fake_spark(Spark {
+            vllm_gpus: vec![0, 1],
+            gpus: vec![(40_000, 0), (40_000, 0)],
+            startup_timeout_secs: 10,
+            ..Default::default()
+        })
+        .await;
+        let sched = quick_scheduler(node, 1);
+        let key = sched.locate(Engine::Vllm, "qwen", false).await.unwrap();
+        assert!(matches!(
+            sched.acquire(key, false).await.err().unwrap(),
+            SchedError::CardsFull(..)
+        ));
+        assert!(log(&spark).is_empty());
+        // 100 GB auf zwei Karten: je 50 GB, jede hat nur 40 GB
+        let audits = audits(&sched);
+        let (_, detail) = audits
+            .iter()
+            .find(|(a, _)| a == "model.too_large")
+            .expect("Audit-Eintrag fehlt");
+        assert!(
+            detail.contains("qwen")
+                && detail.contains("50000 MB")
+                && detail.contains("1 (40000 MB)"),
+            "{detail}"
+        );
+    }
+
+    #[tokio::test]
+    async fn model_larger_than_the_machine_is_audited_when_the_request_is_rejected() {
+        let (logs, _guard) = capture_logs();
+        // 100 GB Bedarf und 4 GB min_free_mb auf einem Rechner mit 100 GB
+        let (node, spark) = fake_spark(Spark {
+            total_mb: Some(100_000),
+            startup_timeout_secs: 10,
+            ..Default::default()
+        })
+        .await;
+        let sched = quick_scheduler(node, 1);
+        let key = sched.locate(Engine::Vllm, "qwen", false).await.unwrap();
+        assert!(matches!(
+            sched.acquire(key, false).await.err().unwrap(),
+            SchedError::Timeout(_)
+        ));
+        assert!(log(&spark).is_empty());
+        let audits = audits(&sched);
+        let (_, detail) = audits
+            .iter()
+            .find(|(a, _)| a == "model.too_large")
+            .expect("Audit-Eintrag fehlt");
+        assert!(
+            detail.contains("min_free_mb 4000 MB") && detail.contains("100000 MB"),
+            "{detail}"
+        );
+        assert!(logs.has("Wartezeit abgelehnt", "rejected after waiting"));
+    }
+
+    #[tokio::test]
+    async fn start_that_cannot_be_aborted_is_logged_and_released() {
+        let (logs, _guard) = capture_logs();
+        let (node, spark) = fake_spark(Spark {
+            vllm_takes: None,
+            startup_timeout_secs: 1,
+            vllm_stop_fails: true,
+            ..Default::default()
+        })
+        .await;
+        let sched = spark_scheduler(node);
+        assert!(use_model(&sched, Engine::Vllm, "qwen").await.is_err());
+        assert_eq!(log(&spark), ["vllm start", "vllm stop failed"]);
+        // Der Slot ist frei; der Abgleich übernimmt die weiter startende Instanz
+        assert!(models(&sched).is_empty());
+        assert!(logs.has(
+            "Laden von qwen ließ sich nicht abbrechen",
+            "loading qwen could not be aborted"
+        ));
+        sched.reconcile().await;
+        assert_eq!(models(&sched), [("qwen".into(), "loading".into())]);
+    }
+
+    #[tokio::test]
+    async fn measurement_is_kept_when_the_database_cannot_store_it() {
+        let (logs, _guard) = capture_logs();
+        let (node, _spark) = fake_spark(Spark::default()).await;
+        let sched = spark_scheduler(node);
+        sched
+            .db
+            .conn()
+            .execute_batch("DROP TABLE model_memory")
+            .unwrap();
+        use_model(&sched, Engine::Ollama, "gpt-oss:20b")
+            .await
+            .unwrap();
+        // Gemessen: 10 GB mehr belegt als vorher, statt geschätzter 9600 MB
+        assert_eq!(sched.need_mb(0, Engine::Ollama, "gpt-oss:20b"), 10_000);
+        assert!(logs.has("Messung nicht gespeichert", "measurement not stored"));
+    }
+
+    #[tokio::test]
+    async fn broken_audit_log_does_not_stop_loading() {
+        let (logs, _guard) = capture_logs();
+        let (node, spark) = fake_spark(Spark::default()).await;
+        let sched = spark_scheduler(node);
+        sched
+            .db
+            .conn()
+            .execute_batch("DROP TABLE audit_log")
+            .unwrap();
+        use_model(&sched, Engine::Ollama, "gpt-oss:20b")
+            .await
+            .unwrap();
+        assert_eq!(log(&spark), ["ollama load (vllm stopped)"]);
+        assert!(logs.has("Audit-Log:", "audit log:"));
+    }
+
+    #[tokio::test]
+    async fn concurrent_requests_share_one_load() {
+        let (node, spark) = fake_spark(Spark {
+            vllm_takes: Some(Duration::from_secs(1)),
+            startup_timeout_secs: 10,
+            ..Default::default()
+        })
+        .await;
+        let sched = spark_scheduler(node);
+        let request = || {
+            let sched = sched.clone();
+            tokio::spawn(async move { use_model(&sched, Engine::Vllm, "qwen").await })
+        };
+        let (a, b) = (request(), request());
+        let waiting =
+            |sched: &Scheduler| sched.snapshot()["nodes"][0]["models"][0]["waiting"].clone();
+        assert!(eventually(|| waiting(&sched) == json!(2)).await);
+        a.await.unwrap().unwrap();
+        b.await.unwrap().unwrap();
+        assert_eq!(waiting(&sched), json!(0));
+        assert!(sched.lock().waiting.is_empty());
+        assert_eq!(log(&spark), ["vllm start"]);
+    }
+
+    /// Die Spark mit llama-server unter derselben Adresse
+    async fn spark_with_llama(spark: Spark) -> (NodeConfig, Shared) {
+        let (mut node, shared) = fake_spark(spark).await;
+        node.llamacpp = node.ollama.clone();
+        (node, shared)
+    }
+
+    #[tokio::test]
+    async fn models_the_engines_unload_by_themselves_are_reported() {
+        let (logs, _guard) = capture_logs();
+        let (node, spark) = spark_with_llama(Spark {
+            vllm_since: Some(Instant::now()),
+            vllm_takes: Some(Duration::ZERO),
+            ollama_loaded: true,
+            llama_models: vec![("gemma", "loaded")],
+            ..Default::default()
+        })
+        .await;
+        let sched = spark_scheduler(node);
+        sched.reconcile().await;
+        assert_eq!(
+            models(&sched),
+            [
+                ("gemma".into(), "loaded".into()),
+                ("gpt-oss:20b".into(), "loaded".into()),
+                ("qwen".into(), "loaded".into()),
+            ]
+        );
+        assert!(logs.has("gemma ist bereits geladen", "gemma is already loaded"));
+        {
+            let mut s = spark.lock().unwrap();
+            s.vllm_since = None;
+            s.ollama_loaded = false;
+            s.llama_models = vec![("gemma", "unloaded")];
+        }
+        sched.reconcile().await;
+        assert!(models(&sched).is_empty());
+        let events = events(&sched);
+        assert_eq!(events.len(), 3, "{events:?}");
+        let has = |what: &str| events.iter().any(|e| e.contains(what));
+        assert!(has("OLLAMA_MAX_LOADED_MODELS"), "{events:?}");
+        assert!(has("--models-max"), "{events:?}");
+        assert!(
+            has("Instanz beendet") || has("instance ended"),
+            "{events:?}"
+        );
+        // llama-server ohne /props: nichts zu beanstanden
+        let report = sched.engine_report(0);
+        assert!(
+            report.iter().all(|(_, _, issues)| issues.is_empty()),
+            "{report:?}"
+        );
+    }
+
+    #[tokio::test]
+    async fn llama_server_settings_are_checked() {
+        let (node, _spark) = spark_with_llama(Spark {
+            llama_models: vec![("gemma", "unloaded"), ("phi", "unloaded")],
+            llama_props: Some(
+                json!({ "role": "model", "models_autoload": true, "max_instances": 1 }),
+            ),
+            ..Default::default()
+        })
+        .await;
+        let sched = spark_scheduler(node);
+        sched.reconcile().await;
+        let report = sched.engine_report(0);
+        let (_, _, issues) = report
+            .iter()
+            .find(|(e, _, _)| *e == Engine::LlamaCpp)
+            .unwrap();
+        assert_eq!(issues.len(), 3, "{issues:?}");
+        assert!(issues[0].contains("Router-Modus"));
+        assert!(issues[1].contains("--no-models-autoload"));
+        assert!(issues[2].contains("--models-max 1") && issues[2].contains("mindestens 2"));
+    }
+
+    #[tokio::test]
+    async fn ollama_reload_with_other_settings_rescales_the_slot() {
+        let (node, spark) = fake_spark(Spark::default()).await;
+        let sched = spark_scheduler(node);
+        use_model(&sched, Engine::Ollama, "gpt-oss:20b")
+            .await
+            .unwrap();
+        let mb = |sched: &Scheduler| sched.snapshot()["nodes"][0]["models"][0]["mb"].clone();
+        assert_eq!(mb(&sched), json!(10_000));
+        // Ollama meldet nach einem Neuladen mit größerem Kontext anderthalbmal so viel
+        spark.lock().unwrap().ollama_size_mb = Some(15_000);
+        sched.reconcile().await;
+        assert_eq!(mb(&sched), json!(15_000));
+        let events = events(&sched);
+        assert!(
+            events
+                .iter()
+                .any(|e| e.contains("15000") && e.contains("10000")),
+            "{events:?}"
+        );
+        // Kleine Schwankungen ändern nichts
+        spark.lock().unwrap().ollama_size_mb = Some(15_100);
+        sched.reconcile().await;
+        assert_eq!(mb(&sched), json!(15_000));
+    }
+
+    #[tokio::test]
+    async fn repeated_list_failures_clear_the_engine_models() {
+        let (logs, _guard) = capture_logs();
+        let (node, spark) = fake_spark(Spark::default()).await;
+        let sched = spark_scheduler(node);
+        use_model(&sched, Engine::Ollama, "gpt-oss:20b")
+            .await
+            .unwrap();
+        spark.lock().unwrap().ollama_ps_fails = true;
+        // Einzelne Fehler sind eher langsame Antworten
+        for _ in 0..LIST_FAILURES_BEFORE_CLEAR - 1 {
+            sched.reconcile().await;
+            assert_eq!(models(&sched).len(), 1);
+        }
+        sched.reconcile().await;
+        assert!(models(&sched).is_empty());
+        assert!(logs.has(
+            "geladene Modelle nicht abrufbar",
+            "loaded models not available"
+        ));
+    }
+
+    #[tokio::test]
+    async fn unreachable_engine_drops_its_models_at_once() {
+        let (logs, _guard) = capture_logs();
+        let (node, spark) = fake_spark(Spark::default()).await;
+        let sched = spark_scheduler(node);
+        use_model(&sched, Engine::Ollama, "gpt-oss:20b")
+            .await
+            .unwrap();
+        spark.lock().unwrap().ollama_down = true;
+        sched.reconcile().await;
+        assert!(models(&sched).is_empty());
+        assert!(sched.reachable_nodes_with(Engine::Ollama).is_empty());
+        assert!(sched.catalog_models(Engine::Ollama).is_empty());
+        assert!(logs.has("Modellliste nicht abrufbar", "model list not available"));
+    }
+
+    #[tokio::test]
+    async fn temporary_ollama_model_is_kept_only_outside_a_load() {
+        let (logs, _guard) = capture_logs();
+        let (node, spark) = fake_spark(Spark {
+            ollama_loaded: true,
+            ollama_temporary: true,
+            ..Default::default()
+        })
+        .await;
+        let sched = spark_scheduler(node);
+        let ollama_issues = |sched: &Scheduler| sched.engine_report(0)[0].2.clone();
+        // Während eines Ladevorgangs auf dem Rechner nicht: das verfälschte dessen Messung
+        {
+            let _loading = sched.load_locks[0].lock().await;
+            sched.reconcile().await;
+        }
+        assert!(log(&spark).is_empty());
+        assert!(ollama_issues(&sched).is_empty());
+        // Scheitert das Zurücksetzen, ist nichts korrigiert
+        spark.lock().unwrap().ollama_keep_fails = true;
+        sched.reconcile().await;
+        assert_eq!(log(&spark), ["ollama keep"]);
+        assert!(ollama_issues(&sched).is_empty());
+        assert!(logs.has(
+            "keep_alive für gpt-oss:20b nicht zurückgesetzt",
+            "keep_alive for gpt-oss:20b not reset"
+        ));
+        spark.lock().unwrap().ollama_keep_fails = false;
+        sched.reconcile().await;
+        let issues = ollama_issues(&sched);
+        assert!(
+            issues.len() == 1 && issues[0].contains("OLLAMA_KEEP_ALIVE=-1"),
+            "{issues:?}"
+        );
+    }
+
+    #[tokio::test]
+    async fn adopted_instance_that_stops_is_unloading() {
+        let (node, spark) = fake_spark(Spark {
+            vllm_state: Some("stopping"),
+            ..Default::default()
+        })
+        .await;
+        let sched = spark_scheduler(node);
+        // Schon beim Übernehmen im Stoppen
+        sched.reconcile().await;
+        assert_eq!(models(&sched), [("qwen".into(), "unloading".into())]);
+        assert!(sched.lock().slots[&key(Engine::Vllm, "qwen")].adopted);
+        // Übernommen beim Starten, dann gestoppt
+        spark.lock().unwrap().vllm_state = None;
+        sched.reconcile().await;
+        assert!(models(&sched).is_empty());
+        spark.lock().unwrap().vllm_since = Some(Instant::now());
+        sched.reconcile().await;
+        assert_eq!(models(&sched), [("qwen".into(), "loading".into())]);
+        spark.lock().unwrap().vllm_state = Some("stopping");
+        sched.reconcile().await;
+        assert_eq!(models(&sched), [("qwen".into(), "unloading".into())]);
+    }
+
+    #[tokio::test]
+    async fn adopted_start_that_never_finishes_is_given_up() {
+        let (node, _spark) = fake_spark(Spark {
+            vllm_since: Some(Instant::now()),
+            vllm_takes: None,
+            startup_timeout_secs: 1,
+            ..Default::default()
+        })
+        .await;
+        let sched = spark_scheduler(node);
+        sched.reconcile().await;
+        assert_eq!(models(&sched), [("qwen".into(), "loading".into())]);
+        tokio::time::sleep(Duration::from_millis(1100)).await;
+        sched.reconcile().await;
+        assert!(models(&sched).is_empty());
+        let events = events(&sched);
+        assert!(
+            events
+                .iter()
+                .any(|e| e.contains("qwen") && (e.contains("über 1 s") || e.contains("over 1 s"))),
+            "{events:?}"
+        );
+    }
+
+    #[tokio::test]
+    async fn list_from_before_a_slot_change_is_discarded() {
+        let (logs, _guard) = capture_logs();
+        let (node, spark) = fake_spark(Spark::default()).await;
+        let sched = spark_scheduler(node);
+        sched.reconcile().await;
+        {
+            let mut s = spark.lock().unwrap();
+            s.ollama_loaded = true;
+            s.ollama_ps_delay = Duration::from_millis(400);
+        }
+        let reconcile = {
+            let sched = sched.clone();
+            tokio::spawn(async move { sched.reconcile().await })
+        };
+        // Während die Liste unterwegs ist, ändert sich etwas an den Slots von Ollama
+        tokio::time::sleep(Duration::from_millis(150)).await;
+        sched.lock().touch(&key(Engine::Ollama, "gpt-oss:20b"));
+        reconcile.await.unwrap();
+        assert!(models(&sched).is_empty());
+        assert!(logs.has("Liste verworfen", "list discarded"));
+        // Die nächste Runde gleicht ab
+        sched.reconcile().await;
+        assert_eq!(models(&sched), [("gpt-oss:20b".into(), "loaded".into())]);
     }
 }

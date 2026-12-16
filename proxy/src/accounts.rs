@@ -1778,4 +1778,122 @@ mod tests {
             .unwrap();
         assert_eq!(user.source, "ldap");
     }
+
+    #[test]
+    fn unknown_roles_are_refused() {
+        for role in [Role::User, Role::Lecturer, Role::Admin] {
+            assert_eq!(Role::parse(role.as_str()).unwrap(), role);
+        }
+        let err = Role::parse("root").unwrap_err().to_string();
+        assert!(err.contains("\"root\""), "{err}");
+    }
+
+    #[test]
+    fn operator_may_grant_uncensored() {
+        assert!(Actor::System.may_grant_uncensored());
+        let db = Db::open(":memory:").unwrap();
+        db.create_user("system", "dozent", None, Role::Lecturer)
+            .unwrap();
+        let dozent = Actor::User(db.user_by_name("dozent").unwrap().unwrap());
+        assert!(!dozent.may_grant_uncensored(), "ohne Erlaubnis");
+    }
+
+    #[test]
+    fn config_admin_is_promoted_when_the_account_exists() {
+        let db = Db::open(":memory:").unwrap();
+        db.create_user("system", "chefin", None, Role::User)
+            .unwrap();
+        db.ensure_admin("Chefin").unwrap();
+        assert_eq!(
+            db.user_by_name("chefin").unwrap().unwrap().role,
+            Role::Admin
+        );
+        assert_eq!(db.audit_log(1).unwrap()[0].2, "user.role");
+        // Ein zweiter Start ändert nichts mehr
+        let before = db.audit_log(100).unwrap().len();
+        db.ensure_admin("chefin").unwrap();
+        assert_eq!(db.audit_log(100).unwrap().len(), before);
+    }
+
+    #[test]
+    fn blank_usernames_are_refused() {
+        let db = Db::open(":memory:").unwrap();
+        assert!(db.create_user("system", "  ", None, Role::User).is_err());
+        assert!(
+            db.create_user("system", "anna b", None, Role::User)
+                .is_err()
+        );
+        assert!(db.list_users().unwrap().is_empty());
+    }
+
+    #[test]
+    fn last_admin_keeps_role_and_access() {
+        let db = Db::open(":memory:").unwrap();
+        db.create_user("system", "chef", None, Role::Admin).unwrap();
+        assert!(db.set_role("system", "chef", Role::User).is_err());
+        assert!(db.set_blocked("system", "chef", true).is_err());
+        assert!(db.set_active("system", "chef", false).is_err());
+        let chef = db.user_by_name("chef").unwrap().unwrap();
+        assert!(chef.role == Role::Admin && chef.active && !chef.blocked);
+        // Mit einem zweiten Administrator geht es
+        db.create_user("system", "chefin", None, Role::Admin)
+            .unwrap();
+        db.set_active("system", "chef", false).unwrap();
+        // Der deaktivierte zählt nicht mehr: die zweite ist jetzt die letzte
+        assert!(db.set_blocked("system", "chefin", true).is_err());
+    }
+
+    #[test]
+    fn registration_needs_a_valid_address() {
+        let db = Db::open(":memory:").unwrap();
+        assert!(db.check_registration("anna", "keine-adresse").is_err());
+        assert!(db.check_registration("anna", "anna@example.org").is_ok());
+    }
+
+    #[test]
+    fn password_check_without_password() {
+        let db = Db::open(":memory:").unwrap();
+        assert!(
+            db.check_password("niemand", "geheim-geheim")
+                .unwrap()
+                .is_none()
+        );
+        db.create_user("system", "anna", None, Role::User).unwrap();
+        assert!(
+            db.check_password("anna", "geheim-geheim")
+                .unwrap()
+                .is_none(),
+            "Konto ohne Passwort"
+        );
+        db.set_password("system", "anna", "geheim-geheim").unwrap();
+        assert!(
+            db.check_password("Anna", "geheim-geheim")
+                .unwrap()
+                .is_some()
+        );
+        assert!(
+            db.check_password("anna", "falsch-falsch")
+                .unwrap()
+                .is_none()
+        );
+    }
+
+    #[test]
+    fn revoking_a_session_twice() {
+        let db = Db::open(":memory:").unwrap();
+        db.create_user("system", "anna", None, Role::User).unwrap();
+        let anna = db.user_by_name("anna").unwrap().unwrap();
+        let (id, token) = db.create_session(&anna, 7, "Laptop").unwrap();
+        assert!(db.revoke_session(&anna, id).unwrap());
+        assert!(db.session_user(&token).unwrap().is_none());
+        assert!(!db.revoke_session(&anna, id).unwrap(), "schon beendet");
+        assert_eq!(
+            db.audit_log(100)
+                .unwrap()
+                .iter()
+                .filter(|e| e.2 == "session.revoke")
+                .count(),
+            1
+        );
+    }
 }

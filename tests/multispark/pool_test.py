@@ -7,9 +7,9 @@ import sys
 import time
 
 sys.path.insert(0, os.path.dirname(os.path.abspath(__file__)))
-from common import KEY, P, ask, check, failures, ground_truth, http, status, where  # noqa: E402
+from common import BIN_DIR, KEY, P, ask, check, failures, ground_truth, http, status, where  # noqa: E402
 
-BIN = "../../target/debug/omega-proxy"
+BIN = f"{BIN_DIR}/omega-proxy"
 
 
 def cli(*args):

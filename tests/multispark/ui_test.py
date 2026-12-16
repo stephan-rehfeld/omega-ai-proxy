@@ -82,9 +82,22 @@ used = [u["usage"]["day"]["requests"] for q in me["quotas"] for u in q["usage"]]
 check(me["keys"] and me["quotas"] and max(used, default=0) >= 2,
       "student sieht Key und Kontingent aus demo.sh")
 
-print("4) Abmelden")
+print("4) Monatsübersicht aus dem Verlauf von demo.sh")
+st, _, body = request("GET", "/omega/api/usage/months", headers={"Cookie": cookies["admin"]})
+months = json.loads(body)
+check(st == 200 and len(months) >= 6, f"abgelaufene Monate: {len(months)}")
+if months:
+    month = months[0]["month"] if isinstance(months[0], dict) else months[0]
+    st, _, body = request("GET", f"/omega/api/usage/months/{month}", headers={"Cookie": cookies["admin"]})
+    detail = json.loads(body)
+    check(st == 200 and detail["days"] and "top" in detail, f"Übersicht für {month}")
+st, _, _ = request("GET", "/omega/api/usage/months", headers={"Cookie": cookies["dozent"]})
+check(st == 403, "nur für Administratoren")
+
+print("5) Abmelden")
 st, hdrs, _ = request("POST", "/omega/api/logout", headers={"Cookie": cookies["student"], "X-Omega-CSRF": "1"})
 check(st == 204 and "Max-Age=0" in hdrs.get("set-cookie", ""), "Abmelden löscht das Cookie")
 check(request("GET", "/omega/api/me", headers={"Cookie": cookies["student"]})[0] == 401, "die Sitzung ist widerrufen")
 
 print("ERGEBNIS:", "alles bestanden" if not failures else f"{len(failures)} Fehler: {failures}")
+sys.exit(1 if failures else 0)

@@ -110,6 +110,8 @@ pub fn router(state: AppState) -> Router<AppState> {
         .route("/keys/{id}", delete(revoke_key))
         .route("/keys/{id}/quota", put(set_key_quota))
         .route("/models", get(models))
+        .route("/catalog", get(model_catalog).put(set_model_info))
+        .route("/catalog/detect", post(detect_modalities))
         .route("/uncensored", get(uncensored_overview))
         .route("/uncensored/models", put(mark_uncensored))
         .route(
@@ -1726,6 +1728,7 @@ async fn set_key_quota(
 async fn models(State(st): State<AppState>, Extension(actor): Extension<Actor>) -> ApiResult {
     let sees = Service::new(&st.db, &actor).sees_uncensored()?;
     let marked = st.db.uncensored_models()?;
+    let infos = st.db.model_infos()?;
     let list: Vec<Value> = st
         .sched
         .catalog_entries()
@@ -1740,10 +1743,45 @@ async fn models(State(st): State<AppState>, Extension(actor): Extension<Actor>) 
             let mb: serde_json::Map<String, Value> =
                 nodes.iter().map(|(n, mb)| (n.clone(), json!(mb))).collect();
             let nodes: Vec<&String> = nodes.iter().map(|(n, _)| n).collect();
-            json!({ "engine": engine.as_str(), "model": model, "id": format!("{}/{model}", engine.as_str()), "nodes": nodes, "mb": mb, "uncensored": uncensored })
+            // Was das Modell versteht und erzeugt und wofür es da ist (Modellkatalog)
+            let normalized = crate::engines::normalize_model(engine, &model);
+            let info = infos
+                .get(&format!("{}/{normalized}", engine.as_str()))
+                .cloned()
+                .unwrap_or_default();
+            json!({ "engine": engine.as_str(), "model": model, "id": format!("{}/{model}", engine.as_str()), "nodes": nodes, "mb": mb, "uncensored": uncensored,
+                    "input": info.input, "output": info.output, "purpose": info.purpose(crate::i18n::Lang::current()) })
         })
         .collect();
     ok(list)
+}
+
+// Modellkatalog (Administratoren)
+
+async fn model_catalog(
+    State(st): State<AppState>,
+    Extension(actor): Extension<Actor>,
+) -> ApiResult {
+    ok(Service::new(&st.db, &actor).model_catalog(&st.sched)?)
+}
+
+async fn set_model_info(
+    State(st): State<AppState>,
+    Extension(actor): Extension<Actor>,
+    Json(input): Json<crate::service::ModelInfoInput>,
+) -> ApiResult {
+    Service::new(&st.db, &actor).set_model_info(&st.sched, &input)?;
+    done()
+}
+
+async fn detect_modalities(
+    State(st): State<AppState>,
+    Extension(actor): Extension<Actor>,
+) -> ApiResult {
+    let found = Service::new(&st.db, &actor)
+        .detect_modalities(&st.sched)
+        .await?;
+    ok(json!({ "detected": found }))
 }
 
 // Uncensored (Administratoren)
@@ -2004,9 +2042,15 @@ async fn revoke_session(
 
 // Betrieb
 
+/// Seite des Audit-Logs: `q` sucht in Wer, Vorgang und Details, `match` nennt dazu Vorgänge
+/// und Akteure mit Komma getrennt (die Oberfläche schickt die, deren Beschriftung passt).
 #[derive(Deserialize)]
-struct LimitQuery {
+struct AuditQuery {
     limit: Option<u32>,
+    offset: Option<u32>,
+    q: Option<String>,
+    #[serde(rename = "match")]
+    codes: Option<String>,
 }
 
 #[derive(Deserialize)]
@@ -2017,9 +2061,24 @@ struct PruneInput {
 async fn audit(
     State(st): State<AppState>,
     Extension(actor): Extension<Actor>,
-    Query(q): Query<LimitQuery>,
+    Query(q): Query<AuditQuery>,
 ) -> ApiResult {
-    ok(Service::new(&st.db, &actor).audit(q.limit.unwrap_or(100).min(10_000))?)
+    let search = q.q.as_deref().unwrap_or("").trim();
+    let codes: Vec<String> = q
+        .codes
+        .as_deref()
+        .unwrap_or("")
+        .split(',')
+        .map(str::trim)
+        .filter(|c| !c.is_empty())
+        .map(String::from)
+        .collect();
+    ok(Service::new(&st.db, &actor).audit(
+        search,
+        &codes,
+        q.limit.unwrap_or(100).min(10_000),
+        q.offset.unwrap_or(0),
+    )?)
 }
 
 async fn prune_usage(
@@ -2296,6 +2355,10 @@ async fn outbox(State(st): State<AppState>, Extension(actor): Extension<Actor>) 
 #[cfg(test)]
 mod tests {
     use super::*;
+    use crate::{
+        auth::tests::{ORIGIN, SoftPasskey, totp_code},
+        testkit::TestProxy,
+    };
 
     #[test]
     fn login_names_are_never_empty() {
@@ -2305,5 +2368,2255 @@ mod tests {
         assert!(login_name("   ").is_err());
         assert!(login_name(&"x".repeat(MAX_USERNAME + 1)).is_err());
         assert!(login_name(&"x".repeat(MAX_USERNAME)).is_ok());
+    }
+
+    #[test]
+    fn wait_times_are_rounded_up() {
+        let de = |secs| Lang::DE.with(|| in_future(Duration::from_secs(secs)));
+        assert_eq!(de(0), "einer Minute");
+        assert_eq!(de(59), "einer Minute");
+        assert_eq!(de(60), "1 Minute");
+        assert_eq!(de(61), "2 Minuten");
+        assert_eq!(de(3540), "59 Minuten");
+        assert_eq!(de(3600), "1 Stunde");
+        assert_eq!(de(3601), "2 Stunden");
+        assert_eq!(de(6 * 3600), "6 Stunden");
+        assert_eq!(de(30 * 3600), "2 Tagen");
+    }
+
+    #[test]
+    fn client_address_only_from_trusted_proxies() {
+        let ui = crate::config::UiConfig::default();
+        let headers = |pairs: &[(&'static str, &str)]| {
+            let mut h = HeaderMap::new();
+            for (k, v) in pairs {
+                h.insert(*k, v.parse().unwrap());
+            }
+            h
+        };
+        let local: SocketAddr = "127.0.0.1:5000".parse().unwrap();
+        let remote: SocketAddr = "192.0.2.7:5000".parse().unwrap();
+        // Der Reverse-Proxy hängt die Adresse rechts an; was links steht, hat der Client gesetzt
+        let xff = headers(&[("x-forwarded-for", "10.9.9.9, 198.51.100.4 ")]);
+        assert_eq!(client_ip(&ui, &xff, local), "198.51.100.4");
+        assert_eq!(
+            client_ip(&ui, &xff, remote),
+            "192.0.2.7",
+            "direkt: nichts glauben"
+        );
+        let real = headers(&[("x-forwarded-for", " , "), ("x-real-ip", " 198.51.100.5")]);
+        assert_eq!(client_ip(&ui, &real, local), "198.51.100.5");
+        assert_eq!(client_ip(&ui, &HeaderMap::new(), local), "127.0.0.1");
+        // Ein Reverse-Proxy aus dem Container-Netz
+        let docker = crate::config::UiConfig {
+            trusted_proxies: vec!["192.0.2.0/24".into()],
+            ..ui
+        };
+        assert_eq!(client_ip(&docker, &xff, remote), "198.51.100.4");
+        let other: SocketAddr = "203.0.113.1:5000".parse().unwrap();
+        assert_eq!(client_ip(&docker, &xff, other), "203.0.113.1");
+    }
+
+    #[test]
+    fn session_cookie_is_found_among_others() {
+        let mut h = HeaderMap::new();
+        h.append(
+            header::COOKIE,
+            "theme=dark; omega_sessionx=nein".parse().unwrap(),
+        );
+        assert_eq!(cookie_token(&h), None);
+        h.append(
+            header::COOKIE,
+            "a=1;  omega_session=abc ; b=2".parse().unwrap(),
+        );
+        assert_eq!(cookie_token(&h).as_deref(), Some("abc"));
+    }
+
+    // Abläufe über HTTP mit dem ganzen Router
+
+    const MAIL: &str = "[mail]\nsmtp_server = \"127.0.0.1\"\nsmtp_port = 1\n\
+                        encryption = \"none\"\nfrom = \"Omega <noreply@example.org>\"\n";
+
+    /// Anfrage an die Verwaltungs-API, wie ein Skript mit Sitzungstoken
+    async fn api(
+        p: &TestProxy,
+        method: &str,
+        path: &str,
+        token: Option<&str>,
+        body: Option<Value>,
+    ) -> (StatusCode, Value) {
+        let (status, _, value) = p
+            .call(method, &format!("/omega/api{path}"), token, body)
+            .await;
+        (status, value)
+    }
+
+    #[tokio::test]
+    async fn model_catalog_detects_and_takes_manual_settings() {
+        let p = TestProxy::start("").await;
+        let (admin, anna) = (
+            p.session("admin", Role::Admin),
+            p.session("anna", Role::User),
+        );
+        let (admin, anna) = (Some(admin.as_str()), Some(anna.as_str()));
+        // Nur Administratoren pflegen den Katalog
+        assert_eq!(
+            api(&p, "GET", "/catalog", anna, None).await.0,
+            StatusCode::FORBIDDEN
+        );
+        assert_eq!(
+            api(&p, "POST", "/catalog/detect", anna, None).await.0,
+            StatusCode::FORBIDDEN
+        );
+        let edit = json!({ "model": "ollama/qwen3:0.6b", "input": ["text"], "output": ["text"], "purposes": { "de": "x" } });
+        assert_eq!(
+            api(&p, "PUT", "/catalog", anna, Some(edit)).await.0,
+            StatusCode::FORBIDDEN
+        );
+
+        // Erkennung: Ollama über /api/show; llama-server nur, solange das Modell geladen ist
+        crate::modalities::detect(&p.state.sched, &p.state.db, false)
+            .await
+            .unwrap();
+        assert!(p.engine.seen("/props").iter().all(|s| s.query.is_none()));
+        let (status, list) = api(&p, "GET", "/catalog", admin, None).await;
+        assert_eq!(status, StatusCode::OK, "{list}");
+        let find = |list: &Value, id: &str| {
+            list.as_array()
+                .unwrap()
+                .iter()
+                .find(|m| m["id"] == id)
+                .cloned()
+                .unwrap()
+        };
+        let qwen = find(&list, "ollama/qwen3:0.6b");
+        assert_eq!(qwen["input"], json!(["text"]));
+        assert_eq!(qwen["output"], json!(["text"]));
+        assert_eq!(qwen["manual"], false);
+        assert_eq!(qwen["detected"]["via"], "ollama");
+        assert_eq!(qwen["detected"]["raw"], "completion, tools, thinking");
+        let llama = find(&list, "llamacpp/smollm2-135m");
+        assert_eq!(llama["input"], json!([]));
+        assert!(llama["detected"].is_null());
+
+        // Geladen meldet llama-server die Modalitäten
+        let key = p.key("client", true);
+        let (status, _, _) = p
+            .call(
+                "POST",
+                "/llamacpp/v1/chat/completions",
+                Some(&key),
+                Some(json!({ "model": "smollm2-135m", "messages": [{ "role": "user", "content": "Hi" }] })),
+            )
+            .await;
+        assert_eq!(status, StatusCode::OK);
+        let (status, r) = api(&p, "POST", "/catalog/detect", admin, None).await;
+        assert_eq!(status, StatusCode::OK, "{r}");
+        let llama = find(
+            &api(&p, "GET", "/catalog", admin, None).await.1,
+            "llamacpp/smollm2-135m",
+        );
+        assert_eq!(llama["input"], json!(["text", "image"]));
+        assert_eq!(llama["detected"]["raw"], "vision: true, audio: false");
+
+        // Von Hand: Reihenfolge egal, Unbekanntes und Leeres abgelehnt, Zweck begrenzt
+        let set = |body: Value| api(&p, "PUT", "/catalog", admin, Some(body));
+        for bad in [
+            json!({ "model": "ollama/qwen3:0.6b", "input": ["text", "smell"], "output": ["text"] }),
+            json!({ "model": "ollama/qwen3:0.6b", "input": [], "output": ["text"] }),
+            json!({ "model": "ollama/qwen3:0.6b", "input": ["text"], "output": null }),
+            json!({ "model": "ollama/qwen3:0.6b", "input": null, "output": null, "purposes": { "de": "x".repeat(121) } }),
+            json!({ "model": "ollama/qwen3:0.6b", "input": null, "output": null, "purposes": { "xx": "Zweck" } }),
+        ] {
+            assert_eq!(set(bad.clone()).await.0, StatusCode::BAD_REQUEST, "{bad}");
+        }
+        assert_eq!(
+            set(json!({ "model": "ollama/gibt-es-nicht", "input": null, "output": null }))
+                .await
+                .0,
+            StatusCode::NOT_FOUND
+        );
+        let ok = set(
+            json!({ "model": "ollama/qwen3:0.6b", "input": ["image", "text"], "output": ["text"],
+                             "purposes": { "de": "  Übungen  ", "en": "Exercises" } }),
+        )
+        .await;
+        assert_eq!(ok.0, StatusCode::NO_CONTENT, "{}", ok.1);
+        assert!(audited(&p, "admin", "model.info"));
+
+        // Alle sehen es in /models, Clients in /v1/models
+        let (_, models) = api(&p, "GET", "/models", anna, None).await;
+        let qwen = find(&models, "ollama/qwen3:0.6b");
+        assert_eq!(qwen["input"], json!(["text", "image"]));
+        assert_eq!(qwen["purpose"], "Übungen");
+        let (_, _, v1) = p
+            .call("GET", "/openai-api/v1/models", Some(&key), None)
+            .await;
+        let entry = v1["data"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .find(|m| m["id"] == "ollama/qwen3:0.6b")
+            .unwrap();
+        assert_eq!(
+            entry["architecture"]["input_modalities"],
+            json!(["text", "image"])
+        );
+        assert_eq!(entry["description"], "Übungen");
+
+        // Zurück auf die Erkennung; eine erneute Erkennung ändert dann auch die Angabe
+        set(json!({ "model": "ollama/qwen3:0.6b", "input": null, "output": null, "purposes": { "de": "Übungen" } })).await;
+        let qwen = find(
+            &api(&p, "GET", "/catalog", admin, None).await.1,
+            "ollama/qwen3:0.6b",
+        );
+        assert_eq!(
+            (qwen["input"].clone(), qwen["manual"].clone()),
+            (json!(["text"]), json!(false))
+        );
+    }
+
+    /// Ein Browser: merkt sich das Sitzungs-Cookie und schickt es samt CSRF-Kopfzeile mit
+    struct Browser<'a> {
+        p: &'a TestProxy,
+        cookie: Option<String>,
+        csrf: bool,
+        /// Clientadresse, wie sie der Reverse-Proxy in X-Forwarded-For meldet
+        ip: Option<&'a str>,
+    }
+
+    impl<'a> Browser<'a> {
+        fn new(p: &'a TestProxy) -> Self {
+            Self {
+                p,
+                cookie: None,
+                csrf: true,
+                ip: None,
+            }
+        }
+
+        fn from(p: &'a TestProxy, ip: &'a str) -> Self {
+            Self {
+                ip: Some(ip),
+                ..Self::new(p)
+            }
+        }
+
+        async fn send(
+            &mut self,
+            method: &str,
+            path: &str,
+            body: Option<Value>,
+        ) -> (StatusCode, HeaderMap, Value) {
+            let mut req = self.p.http.request(
+                method.parse().unwrap(),
+                format!("{}/omega/api{path}", self.p.url),
+            );
+            if let Some(c) = &self.cookie {
+                req = req.header(header::COOKIE, format!("{COOKIE}={c}"));
+                if self.csrf {
+                    req = req.header("x-omega-csrf", "1");
+                }
+            }
+            if let Some(ip) = self.ip {
+                req = req.header("x-forwarded-for", ip);
+            }
+            if let Some(b) = body {
+                req = req.json(&b);
+            }
+            let r = req.send().await.unwrap();
+            let status = r.status();
+            let headers = r.headers().clone();
+            if let Some(set) = headers.get(header::SET_COOKIE) {
+                let value = set.to_str().unwrap().split(';').next().unwrap();
+                let value = value.strip_prefix("omega_session=").unwrap();
+                self.cookie = (!value.is_empty()).then(|| value.to_string());
+            }
+            let bytes = r.bytes().await.unwrap();
+            let value = serde_json::from_slice(&bytes)
+                .unwrap_or_else(|_| Value::String(String::from_utf8_lossy(&bytes).into_owned()));
+            (status, headers, value)
+        }
+
+        async fn call(
+            &mut self,
+            method: &str,
+            path: &str,
+            body: Option<Value>,
+        ) -> (StatusCode, Value) {
+            let (status, _, value) = self.send(method, path, body).await;
+            (status, value)
+        }
+    }
+
+    /// Mails an diese Adresse im Postausgang (Betreff, Text), auch solche mit Anmeldelink
+    fn mails(p: &TestProxy, to: &str) -> Vec<(String, String)> {
+        let conn = p.db().conn();
+        let mut stmt = conn
+            .prepare("SELECT subject, body FROM outbox WHERE to_addr = ?1 ORDER BY id")
+            .unwrap();
+        stmt.query_map([to], |r| Ok((r.get(0)?, r.get(1)?)))
+            .unwrap()
+            .collect::<Result<_, _>>()
+            .unwrap()
+    }
+
+    /// Token aus dem Link der letzten Mail an diese Adresse, etwa nach `#/confirm/`
+    fn token_from_mail(p: &TestProxy, to: &str, marker: &str) -> String {
+        let (_, body) = mails(p, to)
+            .into_iter()
+            .rev()
+            .find(|(_, body)| body.contains(marker))
+            .unwrap_or_else(|| panic!("keine Mail mit {marker} an {to}"));
+        let token: String = body
+            .split(marker)
+            .nth(1)
+            .unwrap()
+            .chars()
+            .take_while(char::is_ascii_alphanumeric)
+            .collect();
+        assert_eq!(token.len(), 64);
+        token
+    }
+
+    /// Aktueller Zeitschritt der Authenticator-App. Kurz vor seinem Ende wird der nächste
+    /// abgewartet, damit Test und Proxy beim folgenden Schritt im selben rechnen.
+    async fn totp_step() -> i64 {
+        loop {
+            let now = crate::db::now();
+            if now % 30 < 22 {
+                return now / 30;
+            }
+            tokio::time::sleep(Duration::from_millis(250)).await;
+        }
+    }
+
+    fn audited(p: &TestProxy, actor: &str, action: &str) -> bool {
+        p.db()
+            .audit_log(1000)
+            .unwrap()
+            .iter()
+            .any(|(_, a, act, _)| a == actor && act == action)
+    }
+
+    #[tokio::test]
+    async fn password_login_cookie_csrf_and_logout() {
+        let p = TestProxy::start("[auth]\nmethods = [\"password\"]\n").await;
+        p.db()
+            .set_password("system", "admin", "richtig-lang")
+            .unwrap();
+        let login = |name: &str, password: &str| json!({ "username": name, "password": password });
+
+        let mut b = Browser::new(&p);
+        let (status, wrong) = b
+            .call("POST", "/login", Some(login("admin", "falsch")))
+            .await;
+        assert_eq!(status, StatusCode::UNAUTHORIZED);
+        assert!(b.cookie.is_none());
+        assert!(audited(&p, "admin", "login.failed"));
+        let (status, unknown) = b
+            .call("POST", "/login", Some(login("niemand", "falsch")))
+            .await;
+        assert_eq!(status, StatusCode::UNAUTHORIZED);
+        assert_eq!(
+            unknown, wrong,
+            "unbekannte Konten antworten wie falsche Passwörter"
+        );
+        let (status, _) = b.call("POST", "/login", Some(login("  ", "x"))).await;
+        assert_eq!(status, StatusCode::BAD_REQUEST);
+
+        // Der Name wird wie beim Anlegen normalisiert
+        let (status, headers, v) = b
+            .send("POST", "/login", Some(login(" Admin ", "richtig-lang")))
+            .await;
+        assert_eq!(status, StatusCode::OK, "{v}");
+        assert_eq!(v["user"]["username"], "admin");
+        assert_eq!(v["enroll"], false);
+        let cookie = headers[header::SET_COOKIE].to_str().unwrap();
+        for attr in [
+            "HttpOnly",
+            "SameSite=Strict",
+            "Path=/omega",
+            "Max-Age=604800",
+        ] {
+            assert!(cookie.contains(attr), "{attr} fehlt: {cookie}");
+        }
+        assert!(
+            !cookie.contains("Secure"),
+            "unter http://localhost ohne Secure"
+        );
+        assert!(audited(&p, "admin", "login"));
+
+        // Lesen geht mit dem Cookie allein, Ändern nur mit der Kopfzeile gegen CSRF
+        let (status, me) = b.call("GET", "/me", None).await;
+        assert_eq!(status, StatusCode::OK);
+        assert_eq!(me["user"]["username"], "admin");
+        assert_eq!(me["enrolling"], false);
+        assert_eq!(me["has_password"], true);
+        b.csrf = false;
+        let (status, v) = b
+            .call("POST", "/groups", Some(json!({ "name": "ohne" })))
+            .await;
+        assert_eq!(status, StatusCode::FORBIDDEN, "{v}");
+        assert_eq!(
+            b.call("POST", "/logout", None).await.0,
+            StatusCode::FORBIDDEN
+        );
+        assert!(p.db().group_by_name("ohne").unwrap().is_none());
+        b.csrf = true;
+        let (status, _) = b
+            .call("POST", "/groups", Some(json!({ "name": "mit" })))
+            .await;
+        assert_eq!(status, StatusCode::CREATED);
+
+        // Ohne gültige Sitzung nichts; ein API-Key ist keine Sitzung
+        assert_eq!(
+            api(&p, "GET", "/me", None, None).await.0,
+            StatusCode::UNAUTHORIZED
+        );
+        let key = p.key("admin", false);
+        for token in ["omega-session-unsinn", key.as_str()] {
+            assert_eq!(
+                api(&p, "GET", "/me", Some(token), None).await.0,
+                StatusCode::UNAUTHORIZED
+            );
+        }
+        // Unbekannte Endpunkte: 404, auch ohne Anmeldung
+        assert_eq!(
+            api(&p, "GET", "/gibtsnicht", None, None).await.0,
+            StatusCode::NOT_FOUND
+        );
+
+        // Abmelden löscht das Cookie und widerruft die Sitzung; andere Sitzungen bleiben
+        let other = p.session("admin", Role::Admin);
+        let old = b.cookie.clone();
+        let (status, headers, _) = b.send("POST", "/logout", None).await;
+        assert_eq!(status, StatusCode::NO_CONTENT);
+        assert!(
+            headers[header::SET_COOKIE]
+                .to_str()
+                .unwrap()
+                .contains("Max-Age=0")
+        );
+        assert!(b.cookie.is_none());
+        b.cookie = old;
+        assert_eq!(b.call("GET", "/me", None).await.0, StatusCode::UNAUTHORIZED);
+        assert_eq!(
+            api(&p, "GET", "/me", Some(&other), None).await.0,
+            StatusCode::OK
+        );
+
+        // Hinter https immer Secure, und die Dauer aus ui.session_days
+        let p = TestProxy::start(
+            "[ui]\npublic_url = \"https://ai.example.org\"\nsession_days = 2\n\
+             [auth]\nmethods = [\"password\"]\n",
+        )
+        .await;
+        p.db()
+            .set_password("system", "admin", "richtig-lang")
+            .unwrap();
+        let (status, headers, _) = Browser::new(&p)
+            .send("POST", "/login", Some(login("admin", "richtig-lang")))
+            .await;
+        assert_eq!(status, StatusCode::OK);
+        let cookie = headers[header::SET_COOKIE].to_str().unwrap();
+        assert!(
+            cookie.contains("; Secure") && cookie.contains("Max-Age=172800"),
+            "{cookie}"
+        );
+    }
+
+    #[tokio::test]
+    async fn local_registration_confirms_by_mail_and_requires_enrollment() {
+        let p = TestProxy::start(&format!(
+            "[auth]\nmethods = [\"passkey\", \"totp\"]\nregistration = \"local\"\n\
+             verify_email = true\nmin_password_length = 10\n{MAIL}"
+        ))
+        .await;
+        let register = |name: &str, email: &str, password: &str| json!({ "username": name, "email": email, "password": password });
+        let mut s = Browser::new(&p);
+        let (status, v) = s.call("GET", "/login", None).await;
+        assert_eq!(status, StatusCode::OK);
+        assert_eq!(v["setup"], true, "erst muss sich first_admin registrieren");
+        assert_eq!(v["verify_email"], true);
+        assert_eq!(v["registration"], "local");
+        assert_eq!(v["min_password_length"], 10);
+        assert_eq!(v["methods"], json!(["passkey", "totp"]));
+
+        let anna = register("anna", "anna@example.org", "lang-genug-1");
+        assert_eq!(
+            s.call("POST", "/login/register", Some(anna.clone()))
+                .await
+                .0,
+            StatusCode::FORBIDDEN
+        );
+        for bad in [
+            register("admin", "admin@example.org", "kurz"),
+            register("Admin!", "admin@example.org", "lang-genug-1"),
+            register("admin", "keine-adresse", "lang-genug-1"),
+            register("", "admin@example.org", "lang-genug-1"),
+        ] {
+            let (status, v) = s.call("POST", "/login/register", Some(bad.clone())).await;
+            assert_eq!(status, StatusCode::BAD_REQUEST, "{bad}: {v}");
+        }
+        assert!(mails(&p, "admin@example.org").is_empty());
+        let (status, v) = s
+            .call(
+                "POST",
+                "/login/register",
+                Some(register("admin", "admin@example.org", "lang-genug-1")),
+            )
+            .await;
+        assert_eq!(status, StatusCode::OK);
+        assert_eq!(v, json!({ "confirm": true }));
+        assert!(s.cookie.is_none(), "noch keine Sitzung");
+        let token = token_from_mail(&p, "admin@example.org", "#/confirm/");
+        let admin = p.db().user_by_name("admin").unwrap().unwrap();
+        assert!(!p.db().has_password(&admin).unwrap(), "erst mit dem Link");
+
+        let confirm = |token: &str, password: &str| json!({ "token": token, "password": password });
+        let (status, _) = s
+            .call(
+                "POST",
+                "/login/confirm",
+                Some(confirm(&token, "falsch-falsch")),
+            )
+            .await;
+        assert_eq!(status, StatusCode::UNAUTHORIZED, "falsches Passwort");
+        let (status, _) = s
+            .call(
+                "POST",
+                "/login/confirm",
+                Some(confirm("unsinn", "lang-genug-1")),
+            )
+            .await;
+        assert_eq!(status, StatusCode::UNAUTHORIZED, "unbekannter Link");
+        let (status, headers, v) = s
+            .send(
+                "POST",
+                "/login/confirm",
+                Some(confirm(&token, "lang-genug-1")),
+            )
+            .await;
+        assert_eq!(status, StatusCode::OK, "{v}");
+        assert_eq!(v["enroll"], true);
+        let cookie = headers[header::SET_COOKIE].to_str().unwrap();
+        assert!(
+            cookie.contains("Max-Age=3600"),
+            "Einrichten ist befristet: {cookie}"
+        );
+        let (status, _) = Browser::new(&p)
+            .call(
+                "POST",
+                "/login/confirm",
+                Some(confirm(&token, "lang-genug-1")),
+            )
+            .await;
+        assert_eq!(status, StatusCode::UNAUTHORIZED, "jeder Link nur einmal");
+        assert_eq!(
+            Browser::new(&p).call("GET", "/login", None).await.1["setup"],
+            false
+        );
+
+        // Bei der Registrierung geht nur das Einrichten der Anmeldung
+        for path in ["/keys", "/users", "/groups", "/sessions"] {
+            let (status, v) = s.call("GET", path, None).await;
+            assert_eq!(status, StatusCode::FORBIDDEN, "{path}");
+            assert_eq!(v["enroll"], true, "{path}");
+        }
+        let (status, me) = s.call("GET", "/me", None).await;
+        assert_eq!(status, StatusCode::OK);
+        assert_eq!(me["enrolling"], true);
+        let (status, methods) = s.call("GET", "/me/auth", None).await;
+        assert_eq!(status, StatusCode::OK);
+        assert_eq!(
+            methods,
+            json!({ "totp": false, "passkeys": [], "recovery_codes": 0 })
+        );
+        assert_eq!(
+            s.call("POST", "/me/enroll/finish", None).await.0,
+            StatusCode::BAD_REQUEST
+        );
+        assert_eq!(
+            s.call("POST", "/me/recovery-codes", None).await.0,
+            StatusCode::BAD_REQUEST
+        );
+
+        let (status, setup) = s.call("POST", "/me/totp", None).await;
+        assert_eq!(status, StatusCode::OK);
+        assert!(
+            setup["uri"]
+                .as_str()
+                .unwrap()
+                .starts_with("otpauth://totp/")
+        );
+        assert!(setup["qr_svg"].as_str().unwrap().contains("<svg"));
+        let secret = setup["secret"].as_str().unwrap().to_string();
+        let code = |step: i64| json!({ "code": totp_code(&secret, step) });
+        let (status, _) = s
+            .call(
+                "POST",
+                "/me/totp/confirm",
+                Some(json!({ "code": "000000" })),
+            )
+            .await;
+        assert_eq!(status, StatusCode::BAD_REQUEST);
+        // Bestätigt mit dem vorigen Schritt, damit die nächsten beiden Codes frei sind
+        let step = totp_step().await;
+        assert_eq!(
+            s.call("POST", "/me/totp/confirm", Some(code(step - 1)))
+                .await
+                .0,
+            StatusCode::NO_CONTENT
+        );
+        let (status, v) = s.call("POST", "/me/enroll/finish", None).await;
+        assert_eq!(
+            status,
+            StatusCode::BAD_REQUEST,
+            "erst mit Wiederherstellungscodes: {v}"
+        );
+        let (status, v) = s.call("POST", "/me/recovery-codes", None).await;
+        assert_eq!(status, StatusCode::OK);
+        let codes: Vec<String> = serde_json::from_value(v["codes"].clone()).unwrap();
+        assert_eq!(codes.len(), crate::auth::RECOVERY_CODES);
+        let before = mails(&p, "admin@example.org").len();
+        assert_eq!(before, 1, "beim Einrichten keine Hinweise einzeln");
+        let (status, headers, _) = s.send("POST", "/me/enroll/finish", None).await;
+        assert_eq!(status, StatusCode::NO_CONTENT);
+        assert!(
+            headers[header::SET_COOKIE]
+                .to_str()
+                .unwrap()
+                .contains("Max-Age=604800")
+        );
+        assert_eq!(s.call("GET", "/keys", None).await.0, StatusCode::OK);
+        assert_eq!(s.call("GET", "/me", None).await.1["enrolling"], false);
+        assert_eq!(
+            mails(&p, "admin@example.org").len(),
+            2,
+            "Mail zur abgeschlossenen Registrierung"
+        );
+        assert_eq!(
+            s.call("POST", "/logout", None).await.0,
+            StatusCode::NO_CONTENT
+        );
+
+        // Eingerichtet: Das Passwort allein reicht nicht mehr, und die Antwort verrät das nicht
+        let mut a = Browser::new(&p);
+        let password = |name: &str| json!({ "username": name, "password": "lang-genug-1" });
+        let (status, refused) = a.call("POST", "/login", Some(password("admin"))).await;
+        assert_eq!(status, StatusCode::UNAUTHORIZED);
+        let (status, unknown) = a.call("POST", "/login", Some(password("niemand"))).await;
+        assert_eq!(status, StatusCode::UNAUTHORIZED);
+        assert_eq!(refused, unknown);
+
+        // App und Passwort; der Code ist verbraucht, auch wenn das Passwort falsch war
+        let totp = |code: String, password: &str| json!({ "username": "admin", "password": password, "code": code });
+        let (status, _) = a
+            .call(
+                "POST",
+                "/login/totp",
+                Some(totp("123456".into(), "lang-genug-1")),
+            )
+            .await;
+        assert_eq!(status, StatusCode::UNAUTHORIZED);
+        let (status, _) = a
+            .call(
+                "POST",
+                "/login/totp",
+                Some(totp(totp_code(&secret, step), "falsch")),
+            )
+            .await;
+        assert_eq!(status, StatusCode::UNAUTHORIZED);
+        let (status, _) = a
+            .call(
+                "POST",
+                "/login/totp",
+                Some(totp(totp_code(&secret, step), "lang-genug-1")),
+            )
+            .await;
+        assert_eq!(status, StatusCode::UNAUTHORIZED, "derselbe Code nur einmal");
+        let (status, v) = a
+            .call(
+                "POST",
+                "/login/totp",
+                Some(totp(totp_code(&secret, step + 1), "lang-genug-1")),
+            )
+            .await;
+        assert_eq!(status, StatusCode::OK, "{v}");
+        assert_eq!(v["enroll"], false);
+        assert!(a.cookie.is_some());
+        assert_eq!(a.call("GET", "/keys", None).await.0, StatusCode::OK);
+
+        // Wiederherstellungscodes, jeder nur einmal, auch in anderer Schreibweise
+        let recovery = |code: &str| json!({ "username": "admin", "code": code });
+        let mut r = Browser::new(&p);
+        assert_eq!(
+            r.call("POST", "/login/recovery", Some(recovery("AAAA-BBBB-CCCC")))
+                .await
+                .0,
+            StatusCode::UNAUTHORIZED
+        );
+        let (status, v) = r
+            .call(
+                "POST",
+                "/login/recovery",
+                Some(recovery(&codes[0].to_lowercase())),
+            )
+            .await;
+        assert_eq!(status, StatusCode::OK);
+        assert_eq!(v["enroll"], false, "es bleiben genug Codes");
+        assert_eq!(
+            r.call("POST", "/login/recovery", Some(recovery(&codes[0])))
+                .await
+                .0,
+            StatusCode::UNAUTHORIZED
+        );
+        assert_eq!(r.call("GET", "/me/auth", None).await.1["recovery_codes"], 9);
+        // Anmeldelinks gibt es hier nicht
+        assert_eq!(
+            r.call("POST", "/login/magic", Some(json!({ "username": "admin" })))
+                .await
+                .0,
+            StatusCode::FORBIDDEN
+        );
+
+        // Danach dürfen sich andere registrieren
+        assert_eq!(
+            Browser::new(&p)
+                .call("POST", "/login/register", Some(anna))
+                .await
+                .1,
+            json!({ "confirm": true })
+        );
+        assert_eq!(mails(&p, "anna@example.org").len(), 1);
+    }
+
+    #[tokio::test]
+    async fn registration_without_mail_and_with_password_login() {
+        let p = TestProxy::start(
+            "[auth]\nmethods = [\"passkey\", \"totp\", \"password\"]\n\
+             registration = \"local\"\ntotp_password = false\n",
+        )
+        .await;
+        // first_admin hat sich hier nicht registriert, aber ein Passwort
+        p.db()
+            .set_password("system", "admin", "admin-passwort")
+            .unwrap();
+        let dora =
+            json!({ "username": "dora", "email": "dora@example.org", "password": "dora-passwort" });
+        let mut c = Browser::new(&p);
+        let (status, v) = c.call("POST", "/login/register", Some(dora.clone())).await;
+        assert_eq!(status, StatusCode::OK, "{v}");
+        assert_eq!(
+            v["enroll"], false,
+            "mit Passwort-Anmeldung ist nichts einzurichten"
+        );
+        assert!(c.cookie.is_some());
+        let (status, me) = c.call("GET", "/me", None).await;
+        assert_eq!(status, StatusCode::OK);
+        assert_eq!(me["has_password"], true);
+        assert_eq!(me["user"]["role"], "user");
+        assert_eq!(
+            mails(&p, "dora@example.org").len(),
+            1,
+            "Mail zur Registrierung"
+        );
+        // Name und Adresse sind vergeben
+        let (status, _) = Browser::new(&p)
+            .call("POST", "/login/register", Some(dora))
+            .await;
+        assert_eq!(status, StatusCode::BAD_REQUEST);
+        let other = json!({ "username": "dora2", "email": "DORA@example.org", "password": "dora-passwort" });
+        assert_eq!(
+            Browser::new(&p)
+                .call("POST", "/login/register", Some(other))
+                .await
+                .0,
+            StatusCode::BAD_REQUEST
+        );
+        let (status, _) = Browser::new(&p)
+            .call(
+                "POST",
+                "/login/confirm",
+                Some(json!({ "token": "x", "password": "y" })),
+            )
+            .await;
+        assert_eq!(status, StatusCode::UNAUTHORIZED);
+        assert_eq!(
+            c.call("POST", "/me/recovery-codes", None).await.0,
+            StatusCode::BAD_REQUEST,
+            "erst App oder Passkey"
+        );
+
+        // App ohne Passwort (auth.totp_password = false)
+        let (_, setup) = c.call("POST", "/me/totp", None).await;
+        let secret = setup["secret"].as_str().unwrap().to_string();
+        let step = totp_step().await;
+        let (status, _) = c
+            .call(
+                "POST",
+                "/me/totp/confirm",
+                Some(json!({ "code": totp_code(&secret, step - 1) })),
+            )
+            .await;
+        assert_eq!(status, StatusCode::NO_CONTENT);
+        assert_eq!(
+            mails(&p, "dora@example.org").len(),
+            2,
+            "Hinweis auf die neue App"
+        );
+        assert_eq!(
+            c.call("POST", "/me/totp", None).await.0,
+            StatusCode::BAD_REQUEST,
+            "schon eingerichtet"
+        );
+        let mut t = Browser::new(&p);
+        let (status, _) = t
+            .call(
+                "POST",
+                "/login/totp",
+                Some(json!({ "username": "dora", "code": totp_code(&secret, step) })),
+            )
+            .await;
+        assert_eq!(status, StatusCode::OK);
+        let (status, _) = Browser::new(&p)
+            .call(
+                "POST",
+                "/login/totp",
+                Some(json!({ "username": "dora", "code": "000000" })),
+            )
+            .await;
+        assert_eq!(status, StatusCode::UNAUTHORIZED);
+        // Mit erlaubtem Passwort geht es trotz App
+        let mut pw = Browser::new(&p);
+        let (status, _) = pw
+            .call(
+                "POST",
+                "/login",
+                Some(json!({ "username": "dora", "password": "dora-passwort" })),
+            )
+            .await;
+        assert_eq!(status, StatusCode::OK);
+        // App entfernen beendet die anderen Sitzungen
+        assert_eq!(
+            c.call("DELETE", "/me/totp", None).await.0,
+            StatusCode::NO_CONTENT
+        );
+        assert_eq!(t.call("GET", "/me", None).await.0, StatusCode::UNAUTHORIZED);
+        assert_eq!(
+            pw.call("GET", "/me", None).await.0,
+            StatusCode::UNAUTHORIZED
+        );
+        assert_eq!(c.call("GET", "/me/auth", None).await.1["totp"], false);
+        assert_eq!(
+            mails(&p, "dora@example.org").len(),
+            3,
+            "Hinweis auf die entfernte App"
+        );
+        assert_eq!(
+            c.call("DELETE", "/me/totp", None).await.0,
+            StatusCode::NO_CONTENT,
+            "auch ohne App"
+        );
+        assert_eq!(mails(&p, "dora@example.org").len(), 3);
+    }
+
+    #[tokio::test]
+    async fn methods_not_offered_are_refused() {
+        let pk = json!({ "username": "admin" });
+        let p = TestProxy::start("[auth]\nregistration = \"none\"\n").await;
+        let register =
+            json!({ "username": "emil", "email": "emil@example.org", "password": "emil-passwort" });
+        assert_eq!(
+            api(&p, "POST", "/login/register", None, Some(register))
+                .await
+                .0,
+            StatusCode::FORBIDDEN
+        );
+        let confirm = json!({ "token": "x", "password": "y" });
+        assert_eq!(
+            api(&p, "POST", "/login/confirm", None, Some(confirm))
+                .await
+                .0,
+            StatusCode::FORBIDDEN
+        );
+        assert_eq!(api(&p, "GET", "/login", None, None).await.1["setup"], false);
+        let magic = json!({ "username": "admin" });
+        assert_eq!(
+            api(&p, "POST", "/login/magic", None, Some(magic.clone()))
+                .await
+                .0,
+            StatusCode::FORBIDDEN
+        );
+        let finish = json!({ "token": "x" });
+        assert_eq!(
+            api(&p, "POST", "/login/magic/finish", None, Some(finish))
+                .await
+                .0,
+            StatusCode::FORBIDDEN
+        );
+
+        let p = TestProxy::start("[auth]\nmethods = [\"passkey\", \"password\"]\n").await;
+        let admin = p.session("admin", Role::Admin);
+        let totp = json!({ "username": "admin", "code": "123456" });
+        assert_eq!(
+            api(&p, "POST", "/login/totp", None, Some(totp)).await.0,
+            StatusCode::FORBIDDEN
+        );
+        assert_eq!(
+            api(&p, "POST", "/me/totp", Some(&admin), None).await.0,
+            StatusCode::FORBIDDEN
+        );
+
+        let p = TestProxy::start("[auth]\nmethods = [\"totp\", \"password\"]\n").await;
+        let admin = p.session("admin", Role::Admin);
+        assert_eq!(
+            api(&p, "POST", "/login/passkey/start", None, Some(pk.clone()))
+                .await
+                .0,
+            StatusCode::FORBIDDEN
+        );
+        let finish = json!({ "id": "x", "credential": {} });
+        let (status, _) = api(&p, "POST", "/login/passkey/finish", None, Some(finish)).await;
+        assert!(matches!(status.as_u16(), 403 | 422), "{status}");
+        let name = json!({ "name": "Laptop" });
+        assert_eq!(
+            api(&p, "POST", "/me/passkeys/start", Some(&admin), Some(name))
+                .await
+                .0,
+            StatusCode::FORBIDDEN
+        );
+
+        let p = TestProxy::start("[auth]\nmethods = [\"password\"]\n").await;
+        let admin = p.session("admin", Role::Admin);
+        let recovery = json!({ "username": "admin", "code": "x" });
+        assert_eq!(
+            api(&p, "POST", "/login/recovery", None, Some(recovery))
+                .await
+                .0,
+            StatusCode::FORBIDDEN
+        );
+        assert_eq!(
+            api(&p, "POST", "/me/totp", Some(&admin), None).await.0,
+            StatusCode::FORBIDDEN
+        );
+        // Ohne zweiten Faktor gibt es nichts einzurichten
+        p.db()
+            .set_password("system", "admin", "admin-passwort")
+            .unwrap();
+        let (status, v) = api(
+            &p,
+            "POST",
+            "/login",
+            None,
+            Some(json!({ "username": "admin", "password": "admin-passwort" })),
+        )
+        .await;
+        assert_eq!(status, StatusCode::OK);
+        assert_eq!(v["enroll"], false);
+    }
+
+    #[tokio::test]
+    async fn passkeys_over_the_api() {
+        let p = TestProxy::start("").await;
+        let admin = p.session("admin", Role::Admin);
+        let admin = Some(admin.as_str());
+        let mut key = SoftPasskey::new(ORIGIN, 21);
+        let start = |name: &str| json!({ "name": name });
+
+        assert_eq!(
+            api(&p, "POST", "/me/passkeys/start", admin, Some(start("  ")))
+                .await
+                .0,
+            StatusCode::BAD_REQUEST
+        );
+        let (status, reg) = api(
+            &p,
+            "POST",
+            "/me/passkeys/start",
+            admin,
+            Some(start("Laptop")),
+        )
+        .await;
+        assert_eq!(status, StatusCode::OK);
+        assert_eq!(reg["options"]["publicKey"]["rp"]["id"], "localhost");
+        let finish = |id: &Value, credential: Value| json!({ "id": id, "credential": credential });
+        let wrong = finish(&json!("abgelaufen"), key.create(&reg["options"]));
+        assert_eq!(
+            api(&p, "POST", "/me/passkeys/finish", admin, Some(wrong))
+                .await
+                .0,
+            StatusCode::BAD_REQUEST
+        );
+        let mut evil = SoftPasskey::new("http://evil.example.org", 22);
+        let foreign = finish(&reg["id"], evil.create(&reg["options"]));
+        assert_eq!(
+            api(&p, "POST", "/me/passkeys/finish", admin, Some(foreign))
+                .await
+                .0,
+            StatusCode::BAD_REQUEST
+        );
+        let (_, reg) = api(
+            &p,
+            "POST",
+            "/me/passkeys/start",
+            admin,
+            Some(start("Laptop")),
+        )
+        .await;
+        let good = finish(&reg["id"], key.create(&reg["options"]));
+        assert_eq!(
+            api(&p, "POST", "/me/passkeys/finish", admin, Some(good.clone()))
+                .await
+                .0,
+            StatusCode::NO_CONTENT
+        );
+        assert_eq!(
+            api(&p, "POST", "/me/passkeys/finish", admin, Some(good))
+                .await
+                .0,
+            StatusCode::BAD_REQUEST,
+            "nur einmal"
+        );
+        let (_, methods) = api(&p, "GET", "/me/auth", admin, None).await;
+        assert_eq!(methods["passkeys"][0]["name"], "Laptop");
+        assert_eq!(methods["passkeys"].as_array().unwrap().len(), 1);
+
+        // Anmeldung mit Passkey; ohne Wiederherstellungscodes geht es erst ans Einrichten
+        let user = |name: &str| json!({ "username": name });
+        let mut b = Browser::new(&p);
+        assert_eq!(
+            b.call("POST", "/login/passkey/start", Some(user("niemand")))
+                .await
+                .0,
+            StatusCode::UNAUTHORIZED
+        );
+        let (status, opts) = b
+            .call("POST", "/login/passkey/start", Some(user("admin")))
+            .await;
+        assert_eq!(status, StatusCode::OK);
+        assert_eq!(
+            opts["options"]["publicKey"]["allowCredentials"][0]["id"],
+            json!(crate::auth::tests::b64u(&key.cred_id))
+        );
+        let tampered = finish(&opts["id"], key.get(&opts["options"], true));
+        assert_eq!(
+            b.call("POST", "/login/passkey/finish", Some(tampered))
+                .await
+                .0,
+            StatusCode::UNAUTHORIZED
+        );
+        let again = finish(&opts["id"], key.get(&opts["options"], false));
+        assert_eq!(
+            b.call("POST", "/login/passkey/finish", Some(again)).await.0,
+            StatusCode::UNAUTHORIZED,
+            "Challenge verbraucht"
+        );
+        let (_, opts) = b
+            .call("POST", "/login/passkey/start", Some(user("admin")))
+            .await;
+        let (status, v) = b
+            .call(
+                "POST",
+                "/login/passkey/finish",
+                Some(finish(&opts["id"], key.get(&opts["options"], false))),
+            )
+            .await;
+        assert_eq!(status, StatusCode::OK);
+        assert_eq!(v["enroll"], true, "ohne Wiederherstellungscodes");
+        assert_eq!(b.call("GET", "/keys", None).await.0, StatusCode::FORBIDDEN);
+        assert_eq!(
+            b.call("POST", "/me/recovery-codes", None).await.0,
+            StatusCode::OK
+        );
+        assert_eq!(
+            b.call("POST", "/me/enroll/finish", None).await.0,
+            StatusCode::NO_CONTENT
+        );
+        assert_eq!(b.call("GET", "/keys", None).await.0, StatusCode::OK);
+        let (_, methods) = b.call("GET", "/me/auth", None).await;
+        assert!(methods["passkeys"][0]["last_used_at"].is_i64());
+        let mut b = Browser::new(&p);
+        let (_, opts) = b
+            .call("POST", "/login/passkey/start", Some(user("admin")))
+            .await;
+        let (status, v) = b
+            .call(
+                "POST",
+                "/login/passkey/finish",
+                Some(finish(&opts["id"], key.get(&opts["options"], false))),
+            )
+            .await;
+        assert_eq!(status, StatusCode::OK);
+        assert_eq!(v["enroll"], false);
+
+        // Ein uncensored Key braucht bei Lecturern die Bestätigung mit dem Passkey
+        let grant = json!({ "uncensored": true });
+        assert_eq!(
+            api(
+                &p,
+                "PUT",
+                "/uncensored/lecturers/dozent",
+                admin,
+                Some(grant.clone())
+            )
+            .await
+            .0,
+            StatusCode::BAD_REQUEST,
+            "noch kein Konto"
+        );
+        let dozent = p.session("dozent", Role::Lecturer);
+        let dozent = Some(dozent.as_str());
+        assert_eq!(
+            api(
+                &p,
+                "PUT",
+                "/uncensored/lecturers/dozent",
+                dozent,
+                Some(grant.clone())
+            )
+            .await
+            .0,
+            StatusCode::FORBIDDEN
+        );
+        assert_eq!(
+            api(
+                &p,
+                "PUT",
+                "/uncensored/lecturers/dozent",
+                admin,
+                Some(grant)
+            )
+            .await
+            .0,
+            StatusCode::NO_CONTENT
+        );
+        let unc = |confirm: Value| json!({ "name": "pentest", "uncensored": true, "purpose": "Übung zu Prompt Injection", "confirm": confirm });
+        assert_eq!(
+            api(&p, "POST", "/keys", dozent, Some(unc(Value::Null)))
+                .await
+                .0,
+            StatusCode::BAD_REQUEST,
+            "erst einrichten"
+        );
+        assert_eq!(
+            api(&p, "POST", "/me/confirm/passkey", dozent, None).await.0,
+            StatusCode::BAD_REQUEST
+        );
+        let mut dkey = SoftPasskey::new(ORIGIN, 23);
+        let (_, reg) = api(
+            &p,
+            "POST",
+            "/me/passkeys/start",
+            dozent,
+            Some(start("Handy")),
+        )
+        .await;
+        let cred = finish(&reg["id"], dkey.create(&reg["options"]));
+        assert_eq!(
+            api(&p, "POST", "/me/passkeys/finish", dozent, Some(cred))
+                .await
+                .0,
+            StatusCode::NO_CONTENT
+        );
+        assert_eq!(
+            api(&p, "POST", "/keys", dozent, Some(unc(Value::Null)))
+                .await
+                .0,
+            StatusCode::FORBIDDEN,
+            "ohne Bestätigung"
+        );
+        let (status, _) = api(&p, "POST", "/keys", dozent, Some(unc(json!("unsinn")))).await;
+        assert_eq!(status, StatusCode::BAD_REQUEST);
+        let (status, ch) = api(&p, "POST", "/me/confirm/passkey", dozent, None).await;
+        assert_eq!(status, StatusCode::OK);
+        let bad = finish(&ch["id"], dkey.get(&ch["options"], true));
+        assert_eq!(
+            api(&p, "POST", "/keys", dozent, Some(unc(bad))).await.0,
+            StatusCode::BAD_REQUEST
+        );
+        assert!(audited(&p, "dozent", "confirm.failed"));
+        // Der Passkey einer anderen Person bestätigt nichts
+        let (_, ch) = api(&p, "POST", "/me/confirm/passkey", dozent, None).await;
+        let foreign = finish(&ch["id"], key.get(&ch["options"], false));
+        assert_eq!(
+            api(&p, "POST", "/keys", dozent, Some(unc(foreign))).await.0,
+            StatusCode::BAD_REQUEST
+        );
+        let (_, ch) = api(&p, "POST", "/me/confirm/passkey", dozent, None).await;
+        let ok = finish(&ch["id"], dkey.get(&ch["options"], false));
+        let (status, v) = api(&p, "POST", "/keys", dozent, Some(unc(ok))).await;
+        assert_eq!(status, StatusCode::CREATED, "{v}");
+
+        // Entfernen: nur eigene, und die anderen Sitzungen enden
+        let (_, methods) = api(&p, "GET", "/me/auth", dozent, None).await;
+        let pid = methods["passkeys"][0]["id"].as_i64().unwrap();
+        let second = p.session("dozent", Role::Lecturer);
+        assert_eq!(
+            api(&p, "DELETE", "/me/passkeys/99999", dozent, None)
+                .await
+                .0,
+            StatusCode::NOT_FOUND
+        );
+        assert_eq!(
+            api(&p, "DELETE", &format!("/me/passkeys/{pid}"), admin, None)
+                .await
+                .0,
+            StatusCode::NOT_FOUND
+        );
+        assert_eq!(
+            api(&p, "DELETE", &format!("/me/passkeys/{pid}"), dozent, None)
+                .await
+                .0,
+            StatusCode::NO_CONTENT
+        );
+        assert_eq!(
+            api(&p, "GET", "/me", Some(&second), None).await.0,
+            StatusCode::UNAUTHORIZED
+        );
+        assert_eq!(api(&p, "GET", "/me", dozent, None).await.0, StatusCode::OK);
+        assert_eq!(
+            api(&p, "POST", "/me/confirm/passkey", dozent, None).await.0,
+            StatusCode::BAD_REQUEST
+        );
+
+        // Zurücksetzen durch Administratoren: Passkeys weg, Sitzungen beendet, Hinweis per Mail
+        p.db()
+            .create_user("system", "bert", Some("bert@example.org"), Role::User)
+            .unwrap();
+        let bert = p.session("bert", Role::User);
+        let mut bkey = SoftPasskey::new(ORIGIN, 24);
+        let (_, reg) = api(
+            &p,
+            "POST",
+            "/me/passkeys/start",
+            Some(&bert),
+            Some(start("Handy")),
+        )
+        .await;
+        let cred = finish(&reg["id"], bkey.create(&reg["options"]));
+        assert_eq!(
+            api(&p, "POST", "/me/passkeys/finish", Some(&bert), Some(cred))
+                .await
+                .0,
+            StatusCode::NO_CONTENT
+        );
+        let mails_before = mails(&p, "bert@example.org").len();
+        assert_eq!(
+            api(&p, "DELETE", "/users/admin/auth", Some(&bert), None)
+                .await
+                .0,
+            StatusCode::FORBIDDEN
+        );
+        assert_eq!(
+            api(&p, "DELETE", "/users/niemand/auth", admin, None)
+                .await
+                .0,
+            StatusCode::NOT_FOUND
+        );
+        assert_eq!(
+            api(&p, "DELETE", "/users/bert/auth", admin, None).await.0,
+            StatusCode::NO_CONTENT
+        );
+        assert_eq!(
+            api(&p, "GET", "/me", Some(&bert), None).await.0,
+            StatusCode::UNAUTHORIZED
+        );
+        assert_eq!(mails(&p, "bert@example.org").len(), mails_before + 1);
+        assert_eq!(
+            api(&p, "POST", "/login/passkey/start", None, Some(user("bert")))
+                .await
+                .0,
+            StatusCode::UNAUTHORIZED
+        );
+        assert!(audited(&p, "admin", "auth.reset"));
+    }
+
+    #[tokio::test]
+    async fn magic_link_is_sent_once_and_works_once() {
+        let p = TestProxy::start(&format!("[auth]\nmethods = [\"magic_link\"]\n{MAIL}")).await;
+        p.db()
+            .create_user("system", "anna", Some("anna@example.org"), Role::User)
+            .unwrap();
+        let admin = p.session("admin", Role::Admin);
+        let anna = json!({ "username": "anna" });
+        assert_eq!(
+            api(&p, "POST", "/login/magic", None, Some(anna.clone()))
+                .await
+                .0,
+            StatusCode::NO_CONTENT
+        );
+        assert_eq!(mails(&p, "anna@example.org").len(), 1);
+        // Gleich danach kein zweiter Link; unbekannte Konten antworten gleich
+        assert_eq!(
+            api(&p, "POST", "/login/magic", None, Some(anna)).await.0,
+            StatusCode::NO_CONTENT
+        );
+        let nobody = json!({ "username": "niemand" });
+        assert_eq!(
+            api(&p, "POST", "/login/magic", None, Some(nobody)).await.0,
+            StatusCode::NO_CONTENT
+        );
+        assert_eq!(mails(&p, "anna@example.org").len(), 1);
+        // Im Postausgang der Verwaltung steht der Link nicht
+        let (status, outbox) = api(&p, "GET", "/outbox", Some(&admin), None).await;
+        assert_eq!(status, StatusCode::OK);
+        assert_eq!(outbox[0]["to"], "anna@example.org");
+        assert_eq!(outbox[0]["body"], "");
+
+        let token = token_from_mail(&p, "anna@example.org", "#/magic/");
+        let finish = |token: &str| json!({ "token": token });
+        assert_eq!(
+            api(
+                &p,
+                "POST",
+                "/login/magic/finish",
+                None,
+                Some(finish("falsch"))
+            )
+            .await
+            .0,
+            StatusCode::UNAUTHORIZED
+        );
+        let mut b = Browser::new(&p);
+        let (status, v) = b
+            .call("POST", "/login/magic/finish", Some(finish(&token)))
+            .await;
+        assert_eq!(status, StatusCode::OK);
+        assert_eq!(v["user"]["username"], "anna");
+        assert_eq!(v["enroll"], false);
+        assert_eq!(b.call("GET", "/me", None).await.0, StatusCode::OK);
+        assert_eq!(
+            api(
+                &p,
+                "POST",
+                "/login/magic/finish",
+                None,
+                Some(finish(&token))
+            )
+            .await
+            .0,
+            StatusCode::UNAUTHORIZED,
+            "nur einmal"
+        );
+
+        // Je Clientadresse nur eine begrenzte Zahl von Links
+        let mut c = Browser::from(&p, "198.51.100.20");
+        for _ in 0..60 {
+            assert_eq!(
+                c.call("POST", "/login/magic", Some(json!({ "username": "anna" })))
+                    .await
+                    .0,
+                StatusCode::NO_CONTENT
+            );
+        }
+        let (status, headers, _) = c
+            .send("POST", "/login/magic", Some(json!({ "username": "anna" })))
+            .await;
+        assert_eq!(status, StatusCode::TOO_MANY_REQUESTS);
+        assert!(headers.contains_key(header::RETRY_AFTER));
+        // Das sperrt aber keine Anmeldungen von dort
+        let (status, _) = c
+            .call("POST", "/login/magic/finish", Some(finish("falsch")))
+            .await;
+        assert_eq!(status, StatusCode::UNAUTHORIZED);
+    }
+
+    #[tokio::test]
+    async fn failed_sign_ins_are_throttled_per_account_and_address() {
+        let p = TestProxy::start("").await;
+        p.user("anna", Role::User);
+        let totp = |name: &str| json!({ "username": name, "password": "x", "code": "000000" });
+        let mut a = Browser::from(&p, "203.0.113.1");
+        let mut statuses = Vec::new();
+        for _ in 0..7 {
+            statuses.push(
+                a.call("POST", "/login/totp", Some(totp("admin")))
+                    .await
+                    .0
+                    .as_u16(),
+            );
+        }
+        assert_eq!(statuses, [401, 401, 401, 401, 401, 429, 429]);
+        let (_, headers, _) = a.send("POST", "/login/totp", Some(totp("admin"))).await;
+        let retry: u64 = headers[header::RETRY_AFTER]
+            .to_str()
+            .unwrap()
+            .parse()
+            .unwrap();
+        assert!((1..=3600).contains(&retry), "{retry}");
+        // Die Sperre gilt dem Konto, auch von anderswo; andere Konten bleiben frei
+        let mut b = Browser::from(&p, "203.0.113.2");
+        assert_eq!(
+            b.call("POST", "/login/totp", Some(totp("admin"))).await.0,
+            StatusCode::TOO_MANY_REQUESTS
+        );
+        assert_eq!(
+            b.call(
+                "POST",
+                "/login/recovery",
+                Some(json!({ "username": "admin", "code": "x" }))
+            )
+            .await
+            .0,
+            StatusCode::TOO_MANY_REQUESTS
+        );
+        assert_eq!(
+            a.call("POST", "/login/totp", Some(totp("anna"))).await.0,
+            StatusCode::UNAUTHORIZED
+        );
+        // Ein Passkey lässt sich nicht raten: dafür gilt die Sperre des Kontos nicht
+        let pk = json!({ "username": "admin" });
+        assert_eq!(
+            b.call("POST", "/login/passkey/start", Some(pk.clone()))
+                .await
+                .0,
+            StatusCode::UNAUTHORIZED
+        );
+
+        // Über viele Namen verteilt sperrt die Adresse
+        let mut c = Browser::from(&p, "203.0.113.3");
+        let mut statuses = Vec::new();
+        for i in 0..27 {
+            let body = json!({ "username": format!("name{i}"), "code": "x" });
+            statuses.push(
+                c.call("POST", "/login/recovery", Some(body))
+                    .await
+                    .0
+                    .as_u16(),
+            );
+        }
+        assert!(statuses[..25].iter().all(|s| *s == 401), "{statuses:?}");
+        assert!(statuses[25..].iter().all(|s| *s == 429), "{statuses:?}");
+        for (path, body) in [
+            ("/login/passkey/start", pk.clone()),
+            ("/login/totp", totp("anna")),
+            (
+                "/login/passkey/finish",
+                json!({ "id": "x", "credential": {} }),
+            ),
+        ] {
+            let (status, v) = c.call("POST", path, Some(body)).await;
+            assert!(matches!(status.as_u16(), 429 | 422), "{path}: {status} {v}");
+        }
+        // Gezählt wird der Eintrag des Reverse-Proxys, nicht was der Client davor schreibt
+        let mut spoofed = Browser::from(&p, "203.0.113.3, 203.0.113.4");
+        assert_eq!(
+            spoofed
+                .call("POST", "/login/totp", Some(totp("anna")))
+                .await
+                .0,
+            StatusCode::UNAUTHORIZED
+        );
+        let mut behind = Browser::from(&p, "203.0.113.4, 203.0.113.3");
+        assert_eq!(
+            behind
+                .call("POST", "/login/totp", Some(totp("anna")))
+                .await
+                .0,
+            StatusCode::TOO_MANY_REQUESTS
+        );
+    }
+
+    #[tokio::test]
+    async fn admin_only_endpoints_refuse_users_and_lecturers() {
+        let p = TestProxy::start("").await;
+        let admin = p.session("admin", Role::Admin);
+        let anna = p.session("anna", Role::User);
+        let dozent = p.session("dozent", Role::Lecturer);
+        let admin_only: Vec<(&str, &str, Option<Value>)> = vec![
+            ("GET", "/users", None),
+            (
+                "POST",
+                "/users",
+                Some(json!({ "username": "neu", "role": "user" })),
+            ),
+            ("PATCH", "/users/anna", Some(json!({ "blocked": true }))),
+            (
+                "POST",
+                "/users/admin/password",
+                Some(json!({ "password": "neues-passwort" })),
+            ),
+            ("DELETE", "/users/anna/auth", None),
+            ("GET", "/audit", None),
+            ("GET", "/status", None),
+            ("GET", "/outbox", None),
+            ("GET", "/usage/daily", None),
+            ("GET", "/usage/top", None),
+            ("GET", "/usage/wait", None),
+            ("GET", "/usage/hourly", None),
+            ("GET", "/usage/models", None),
+            ("GET", "/usage/months", None),
+            ("GET", "/usage/months/2001-01", None),
+            (
+                "POST",
+                "/usage/prune",
+                Some(json!({ "older_than_days": 30 })),
+            ),
+            ("GET", "/gdpr/anna", None),
+            ("GET", "/gdpr/anna/report", None),
+            ("POST", "/gdpr/anna/delete", Some(json!({ "confirm": "x" }))),
+            ("POST", "/nodes/n1/pool", Some(json!({ "in_pool": false }))),
+            ("GET", "/uncensored", None),
+            (
+                "PUT",
+                "/uncensored/models",
+                Some(json!({ "model": "ollama/qwen3:0.6b", "uncensored": true })),
+            ),
+            (
+                "PUT",
+                "/uncensored/lecturers/dozent",
+                Some(json!({ "uncensored": true })),
+            ),
+            (
+                "POST",
+                "/schedule",
+                Some(json!({ "kind": "window", "models": ["ollama/qwen3:0.6b"] })),
+            ),
+        ];
+        for (method, path, body) in &admin_only {
+            for token in [&anna, &dozent] {
+                let (status, v) = api(&p, method, path, Some(token), body.clone()).await;
+                assert_eq!(status, StatusCode::FORBIDDEN, "{method} {path}: {v}");
+            }
+        }
+        assert!(!p.db().user_by_name("anna").unwrap().unwrap().blocked);
+        assert!(p.db().user_by_name("neu").unwrap().is_none());
+
+        let admin = Some(admin.as_str());
+        for path in [
+            "/users",
+            "/audit?limit=5",
+            "/status",
+            "/outbox",
+            "/usage/daily?days=3",
+            "/usage/top?days=3&limit=3",
+            "/usage/wait",
+            "/usage/hourly",
+            "/usage/models",
+            "/usage/months",
+            "/gdpr/anna",
+            "/uncensored",
+            "/sessions",
+        ] {
+            let (status, v) = api(&p, "GET", path, admin, None).await;
+            assert_eq!(status, StatusCode::OK, "{path}: {v}");
+        }
+        assert_eq!(
+            api(&p, "GET", "/usage/months", admin, None).await.1,
+            json!([])
+        );
+        let (status, nodes) = api(&p, "GET", "/status", admin, None).await;
+        assert_eq!(status, StatusCode::OK);
+        assert_eq!(nodes["nodes"][0]["name"], "n1");
+        assert!(nodes["nodes"][0]["engines"].is_array());
+        let (status, headers, report) = p
+            .call("GET", "/omega/api/gdpr/anna/report", admin, None)
+            .await;
+        assert_eq!(status, StatusCode::OK);
+        assert!(
+            headers[header::CONTENT_TYPE]
+                .to_str()
+                .unwrap()
+                .starts_with("text/html")
+        );
+        assert!(
+            headers[header::CONTENT_SECURITY_POLICY]
+                .to_str()
+                .unwrap()
+                .contains("default-src 'none'")
+        );
+        assert!(report.as_str().unwrap().contains("anna"));
+        for (method, path, body) in [
+            ("GET", "/usage/months/2001-01", None),
+            ("GET", "/usage/months/kein-monat", None),
+            ("GET", "/gdpr/niemand", None),
+            ("GET", "/gdpr/niemand/report", None),
+            (
+                "POST",
+                "/gdpr/niemand/delete",
+                Some(json!({ "confirm": "x" })),
+            ),
+            ("DELETE", "/users/niemand/auth", None),
+            ("PATCH", "/users/niemand", Some(json!({ "role": "user" }))),
+            (
+                "POST",
+                "/users/niemand/password",
+                Some(json!({ "password": "neues-passwort" })),
+            ),
+            ("DELETE", "/sessions/99999", None),
+            ("GET", "/gibtsnicht", None),
+        ] {
+            let (status, v) = api(&p, method, path, admin, body).await;
+            assert_eq!(status, StatusCode::NOT_FOUND, "{method} {path}: {v}");
+        }
+        // Löschen nach DSGVO: nur mit dem Bestätigungswort, nie Administratoren
+        let wrong = json!({ "confirm": "falsch" });
+        assert_eq!(
+            api(&p, "POST", "/gdpr/anna/delete", admin, Some(wrong))
+                .await
+                .0,
+            StatusCode::BAD_REQUEST
+        );
+        let (status, _) = api(
+            &p,
+            "POST",
+            "/gdpr/admin/delete",
+            admin,
+            Some(json!({ "confirm": "x" })),
+        )
+        .await;
+        assert_eq!(status, StatusCode::FORBIDDEN);
+        assert!(p.db().user_by_name("anna").unwrap().is_some());
+        // Rechner aus dem Pool nehmen und zurück
+        let out = json!({ "in_pool": false, "reason": "Wartung" });
+        let (status, v) = api(&p, "POST", "/nodes/n1/pool", admin, Some(out.clone())).await;
+        assert_eq!(status, StatusCode::OK, "{v}");
+        assert_eq!(v, json!({ "node": "n1", "in_pool": false }));
+        assert_eq!(
+            api(&p, "POST", "/nodes/n9/pool", admin, Some(out)).await.0,
+            StatusCode::NOT_FOUND
+        );
+        let back = json!({ "in_pool": true });
+        assert_eq!(
+            api(&p, "POST", "/nodes/n1/pool", admin, Some(back)).await.0,
+            StatusCode::OK
+        );
+        let (status, v) = api(
+            &p,
+            "POST",
+            "/usage/prune",
+            admin,
+            Some(json!({ "older_than_days": 30 })),
+        )
+        .await;
+        assert_eq!(status, StatusCode::OK, "{v}");
+        assert_eq!(v["deleted"], 0);
+
+        // Ohne Anmeldung nur das öffentliche Dashboard und die Anmeldeseite
+        for path in [
+            "/public/dashboard",
+            "/public/schedule",
+            "/public/usage?days=3",
+            "/login",
+        ] {
+            assert_eq!(
+                api(&p, "GET", path, None, None).await.0,
+                StatusCode::OK,
+                "{path}"
+            );
+        }
+        assert!(
+            !api(&p, "GET", "/login", None, None).await.1["languages"]
+                .as_array()
+                .unwrap()
+                .is_empty()
+        );
+        assert_eq!(
+            api(&p, "GET", "/users", None, None).await.0,
+            StatusCode::UNAUTHORIZED
+        );
+    }
+
+    #[tokio::test]
+    async fn groups_quotas_keys_sessions_and_recordings() {
+        let p = TestProxy::start("").await;
+        let admin = p.session("admin", Role::Admin);
+        let anna = p.session("anna", Role::User);
+        let dozent = p.session("dozent", Role::Lecturer);
+        let dozent2 = p.session("dozent2", Role::Lecturer);
+        let (admin, anna, dozent, dozent2) = (
+            Some(admin.as_str()),
+            Some(anna.as_str()),
+            Some(dozent.as_str()),
+            Some(dozent2.as_str()),
+        );
+
+        // Gruppen
+        let group = json!({ "name": "ki-2026" });
+        assert_eq!(
+            api(&p, "POST", "/groups", dozent, Some(group.clone()))
+                .await
+                .0,
+            StatusCode::CREATED
+        );
+        assert_eq!(
+            api(&p, "POST", "/groups", dozent, Some(group)).await.0,
+            StatusCode::BAD_REQUEST
+        );
+        assert_eq!(
+            api(
+                &p,
+                "POST",
+                "/groups",
+                anna,
+                Some(json!({ "name": "meine" }))
+            )
+            .await
+            .0,
+            StatusCode::FORBIDDEN
+        );
+        let members = json!({ "usernames": ["anna", " "] });
+        assert_eq!(
+            api(
+                &p,
+                "POST",
+                "/groups/ki-2026/members",
+                dozent2,
+                Some(members.clone())
+            )
+            .await
+            .0,
+            StatusCode::FORBIDDEN
+        );
+        let (status, added) =
+            api(&p, "POST", "/groups/ki-2026/members", dozent, Some(members)).await;
+        assert_eq!(status, StatusCode::OK);
+        assert_eq!(added, json!([{ "username": "anna", "result": "New" }]));
+        let (status, g) = api(&p, "GET", "/groups/ki-2026", dozent, None).await;
+        assert_eq!(status, StatusCode::OK, "{g}");
+        assert_eq!(
+            api(&p, "GET", "/groups/gibtsnicht", dozent, None).await.0,
+            StatusCode::NOT_FOUND
+        );
+        assert_eq!(
+            api(&p, "GET", "/groups", dozent, None).await.0,
+            StatusCode::OK
+        );
+
+        // Kontingente
+        let quota = json!({ "name": "praktikum", "group": "ki-2026", "tokens": { "day": 100000 },
+            "requests": { "hour": 100 }, "models": ["ollama/smollm2:135m"], "note": "KI" });
+        let (status, q) = api(&p, "POST", "/quotas", dozent, Some(quota)).await;
+        assert_eq!(status, StatusCode::CREATED, "{q}");
+        let qid = q["id"].as_i64().unwrap();
+        let (status, _) = api(
+            &p,
+            "POST",
+            "/quotas",
+            dozent,
+            Some(json!({ "name": "x", "foo": 1 })),
+        )
+        .await;
+        assert!(status.is_client_error(), "unbekanntes Feld: {status}");
+        let (status, quotas) = api(&p, "GET", "/quotas", anna, None).await;
+        assert_eq!(status, StatusCode::OK);
+        assert_eq!(quotas[0]["name"], "praktikum");
+        assert_eq!(
+            api(&p, "GET", &format!("/quotas/{qid}"), anna, None)
+                .await
+                .0,
+            StatusCode::OK
+        );
+        assert_eq!(
+            api(&p, "GET", "/quotas/99999", admin, None).await.0,
+            StatusCode::NOT_FOUND
+        );
+
+        // Keys
+        let (status, k) = api(
+            &p,
+            "POST",
+            "/keys",
+            anna,
+            Some(json!({ "name": "laptop", "quota_id": qid })),
+        )
+        .await;
+        assert_eq!(status, StatusCode::CREATED, "{k}");
+        assert!(k["key"].as_str().unwrap().starts_with("omega-"));
+        let kid = k["id"].as_i64().unwrap();
+        assert_eq!(
+            api(&p, "POST", "/keys", anna, Some(json!({ "name": "frei" })))
+                .await
+                .0,
+            StatusCode::FORBIDDEN
+        );
+        let super_key = json!({ "name": "s", "is_super": true });
+        assert_eq!(
+            api(&p, "POST", "/keys", anna, Some(super_key)).await.0,
+            StatusCode::FORBIDDEN
+        );
+        assert_eq!(
+            api(&p, "POST", "/keys", anna, Some(json!({ "name": 1 })))
+                .await
+                .0,
+            StatusCode::BAD_REQUEST
+        );
+        assert_eq!(
+            api(
+                &p,
+                "PUT",
+                &format!("/keys/{kid}/quota"),
+                anna,
+                Some(json!({ "quota_id": null }))
+            )
+            .await
+            .0,
+            StatusCode::FORBIDDEN
+        );
+        assert_eq!(
+            api(
+                &p,
+                "PUT",
+                &format!("/keys/{kid}/quota"),
+                anna,
+                Some(json!({ "quota_id": qid }))
+            )
+            .await
+            .0,
+            StatusCode::NO_CONTENT
+        );
+        assert_eq!(
+            api(&p, "DELETE", &format!("/keys/{kid}"), dozent2, None)
+                .await
+                .0,
+            StatusCode::FORBIDDEN
+        );
+        let (status, models) = api(&p, "GET", "/models", anna, None).await;
+        assert_eq!(status, StatusCode::OK);
+        assert!(
+            models
+                .as_array()
+                .unwrap()
+                .iter()
+                .any(|m| m["id"] == "ollama/smollm2:135m")
+        );
+
+        // Aufzeichnung über die API; herunterladen darf nur, wem der Key gehört
+        let start = json!({ "key_id": kid, "count": 1 });
+        assert_eq!(
+            api(&p, "POST", "/recordings", admin, Some(start.clone()))
+                .await
+                .0,
+            StatusCode::FORBIDDEN
+        );
+        let (status, r) = api(&p, "POST", "/recordings", anna, Some(start)).await;
+        assert_eq!(status, StatusCode::CREATED, "{r}");
+        let rid = r["id"].as_i64().unwrap();
+        let key = k["key"].as_str().unwrap();
+        let ask = json!({ "model": "smollm2:135m", "prompt": "Hi", "stream": false });
+        let (status, _, _) = p
+            .call("POST", "/ollama/api/generate", Some(key), Some(ask))
+            .await;
+        assert_eq!(status, StatusCode::OK);
+        let mut ready = false;
+        for _ in 0..100 {
+            let (_, recs) = api(&p, "GET", "/recordings", anna, None).await;
+            if recs[0]["phase"] == "ready" {
+                ready = true;
+                break;
+            }
+            tokio::time::sleep(Duration::from_millis(20)).await;
+        }
+        assert!(ready, "die Aufzeichnung ist nach einer Anfrage fertig");
+        let download = format!("/omega/api/recordings/{rid}/download");
+        assert_eq!(
+            p.call("GET", &download, dozent, None).await.0,
+            StatusCode::FORBIDDEN
+        );
+        let (status, headers, body) = p.call("GET", &download, anna, None).await;
+        assert_eq!(status, StatusCode::OK);
+        assert_eq!(headers[header::CONTENT_TYPE], "application/x-ndjson");
+        assert!(
+            headers[header::CONTENT_DISPOSITION]
+                .to_str()
+                .unwrap()
+                .contains(&format!("aufzeichnung-{rid}.jsonl"))
+        );
+        let line: Value = serde_json::from_str(
+            body.as_str()
+                .unwrap_or(&body.to_string())
+                .lines()
+                .next()
+                .unwrap(),
+        )
+        .unwrap();
+        assert_eq!(line["model"], "smollm2:135m");
+        assert_eq!(
+            api(&p, "GET", "/recordings/99999/download", anna, None)
+                .await
+                .0,
+            StatusCode::NOT_FOUND
+        );
+        let (status, k2) = api(
+            &p,
+            "POST",
+            "/keys",
+            anna,
+            Some(json!({ "name": "debug", "quota_id": qid })),
+        )
+        .await;
+        assert_eq!(status, StatusCode::CREATED);
+        let stop = json!({ "key_id": k2["id"] });
+        assert_eq!(
+            api(
+                &p,
+                "POST",
+                "/recordings",
+                anna,
+                Some(json!({ "key_id": k2["id"], "count": 5 }))
+            )
+            .await
+            .0,
+            StatusCode::CREATED
+        );
+        assert_eq!(
+            api(&p, "POST", "/recordings/stop", anna, Some(stop.clone()))
+                .await
+                .0,
+            StatusCode::OK
+        );
+        assert_eq!(
+            api(&p, "POST", "/recordings/stop", anna, Some(stop))
+                .await
+                .0,
+            StatusCode::NOT_FOUND
+        );
+
+        // Sitzungen: eigene widerrufen, gesperrte Konten verlieren ihre
+        let (status, sessions) = api(&p, "GET", "/sessions", anna, None).await;
+        assert_eq!(status, StatusCode::OK);
+        let sid = sessions[0]["id"].as_i64().unwrap();
+        assert_eq!(
+            api(&p, "DELETE", &format!("/sessions/{sid}"), dozent, None)
+                .await
+                .0,
+            StatusCode::NOT_FOUND
+        );
+        assert_eq!(
+            api(&p, "DELETE", &format!("/sessions/{sid}"), anna, None)
+                .await
+                .0,
+            StatusCode::NO_CONTENT
+        );
+        assert_eq!(
+            api(&p, "GET", "/me", anna, None).await.0,
+            StatusCode::UNAUTHORIZED
+        );
+        let anna = p.session("anna", Role::User);
+        let anna = Some(anna.as_str());
+        let (status, v) = api(
+            &p,
+            "PATCH",
+            "/users/anna",
+            admin,
+            Some(json!({ "blocked": true })),
+        )
+        .await;
+        assert_eq!(status, StatusCode::OK, "{v}");
+        assert_eq!(
+            api(&p, "GET", "/me", anna, None).await.0,
+            StatusCode::UNAUTHORIZED
+        );
+        assert_eq!(
+            api(
+                &p,
+                "PATCH",
+                "/users/anna",
+                admin,
+                Some(json!({ "blocked": false }))
+            )
+            .await
+            .0,
+            StatusCode::OK
+        );
+        let anna = p.session("anna", Role::User);
+        let anna = Some(anna.as_str());
+        let (status, log) = api(&p, "GET", "/audit?limit=500", admin, None).await;
+        assert_eq!(status, StatusCode::OK);
+        assert!(
+            log.as_array()
+                .unwrap()
+                .iter()
+                .any(|e| e["actor"] == "dozent")
+        );
+        // Seitenweise und mit Suche, wie die Oberfläche blättert
+        let all = log.as_array().unwrap();
+        let (_, second) = api(&p, "GET", "/audit?limit=1&offset=1", admin, None).await;
+        assert_eq!(second.as_array().unwrap(), &all[1..2]);
+        let (_, found) = api(&p, "GET", "/audit?limit=500&q=dozent", admin, None).await;
+        let found = found.as_array().unwrap();
+        assert!(!found.is_empty() && found.len() < all.len());
+        let (_, by_code) = api(
+            &p,
+            "GET",
+            "/audit?limit=500&q=xyz-nirgends&match=login,%20",
+            admin,
+            None,
+        )
+        .await;
+        assert!(
+            by_code
+                .as_array()
+                .unwrap()
+                .iter()
+                .all(|e| e["action"] == "login")
+        );
+
+        // Konten anlegen und Passwörter setzen
+        let (status, u) = api(
+            &p,
+            "POST",
+            "/users",
+            admin,
+            Some(json!({ "username": "neu", "role": "user" })),
+        )
+        .await;
+        assert_eq!(status, StatusCode::CREATED, "{u}");
+        let pw = json!({ "password": "neues-passwort" });
+        assert_eq!(
+            api(&p, "POST", "/users/neu/password", anna, Some(pw.clone()))
+                .await
+                .0,
+            StatusCode::FORBIDDEN
+        );
+        assert_eq!(
+            api(
+                &p,
+                "POST",
+                "/users/neu/password",
+                admin,
+                Some(json!({ "password": "kurz" }))
+            )
+            .await
+            .0,
+            StatusCode::BAD_REQUEST
+        );
+        assert_eq!(
+            api(&p, "POST", "/users/neu/password", admin, Some(pw))
+                .await
+                .0,
+            StatusCode::NO_CONTENT
+        );
+        assert!(
+            p.db()
+                .check_password("neu", "neues-passwort")
+                .unwrap()
+                .is_some()
+        );
+
+        // Zeitplan nur für Administratoren
+        let window = json!({ "kind": "window", "models": ["ollama/qwen3:0.6b"], "until": "+60s" });
+        assert_eq!(
+            api(&p, "POST", "/schedule", dozent, Some(window.clone()))
+                .await
+                .0,
+            StatusCode::FORBIDDEN
+        );
+        let (status, e) = api(&p, "POST", "/schedule", admin, Some(window.clone())).await;
+        assert_eq!(status, StatusCode::CREATED, "{e}");
+        let path = format!("/schedule/{}", e["id"]);
+        // Den ganzen Plan sehen nur Administratoren, alle anderen den öffentlichen
+        assert_eq!(
+            api(&p, "GET", "/schedule", anna, None).await.0,
+            StatusCode::FORBIDDEN
+        );
+        assert_eq!(
+            api(&p, "GET", "/schedule", admin, None).await.0,
+            StatusCode::OK
+        );
+        assert_eq!(
+            api(&p, "PUT", &path, admin, Some(window)).await.0,
+            StatusCode::OK
+        );
+        assert_eq!(
+            api(&p, "DELETE", &path, dozent, None).await.0,
+            StatusCode::FORBIDDEN
+        );
+        assert_eq!(
+            api(&p, "DELETE", &path, admin, None).await.0,
+            StatusCode::NO_CONTENT
+        );
+        assert_eq!(
+            api(&p, "DELETE", &path, admin, None).await.0,
+            StatusCode::NOT_FOUND
+        );
+
+        // Aufräumen in der richtigen Reihenfolge
+        assert_eq!(
+            api(&p, "DELETE", "/groups/ki-2026/members/anna", dozent2, None)
+                .await
+                .0,
+            StatusCode::FORBIDDEN
+        );
+        assert_eq!(
+            api(&p, "DELETE", "/groups/ki-2026/members/anna", dozent, None)
+                .await
+                .0,
+            StatusCode::NO_CONTENT
+        );
+        assert_eq!(
+            api(&p, "DELETE", "/groups/ki-2026/members/anna", dozent, None)
+                .await
+                .0,
+            StatusCode::NOT_FOUND
+        );
+        let quota = format!("/quotas/{qid}");
+        assert_eq!(
+            api(&p, "DELETE", &quota, anna, None).await.0,
+            StatusCode::FORBIDDEN
+        );
+        assert_eq!(
+            api(&p, "DELETE", "/groups/ki-2026", dozent, None).await.0,
+            StatusCode::BAD_REQUEST,
+            "Gruppe mit Kontingent"
+        );
+        assert_eq!(
+            api(&p, "DELETE", &quota, dozent, None).await.0,
+            StatusCode::BAD_REQUEST,
+            "Kontingent mit Keys"
+        );
+        for id in [kid, k2["id"].as_i64().unwrap()] {
+            assert_eq!(
+                api(&p, "DELETE", &format!("/keys/{id}"), anna, None)
+                    .await
+                    .0,
+                StatusCode::NO_CONTENT
+            );
+        }
+        assert_eq!(
+            api(&p, "DELETE", &quota, dozent, None).await.0,
+            StatusCode::NO_CONTENT
+        );
+        assert_eq!(
+            api(&p, "DELETE", &quota, dozent, None).await.0,
+            StatusCode::NOT_FOUND
+        );
+        assert_eq!(
+            api(&p, "DELETE", "/groups/ki-2026", dozent2, None).await.0,
+            StatusCode::FORBIDDEN
+        );
+        assert_eq!(
+            api(&p, "DELETE", "/groups/ki-2026", dozent, None).await.0,
+            StatusCode::NO_CONTENT
+        );
+        assert_eq!(
+            api(&p, "DELETE", "/groups/ki-2026", dozent, None).await.0,
+            StatusCode::NOT_FOUND
+        );
+    }
+
+    #[tokio::test]
+    async fn own_theme_language_password_and_report() {
+        let p = TestProxy::start("[auth]\nmethods = [\"password\"]\n").await;
+        p.db()
+            .create_user("system", "anna", Some("anna@example.org"), Role::User)
+            .unwrap();
+        p.db()
+            .set_password("system", "anna", "anna-passwort")
+            .unwrap();
+        let mut b = Browser::new(&p);
+        let login = |password: &str| json!({ "username": "anna", "password": password });
+        assert_eq!(
+            b.call("POST", "/login", Some(login("anna-passwort")))
+                .await
+                .0,
+            StatusCode::OK
+        );
+
+        assert_eq!(
+            b.call("PUT", "/me/theme", Some(json!({ "theme": "light" })))
+                .await
+                .0,
+            StatusCode::NO_CONTENT
+        );
+        assert_eq!(b.call("GET", "/me", None).await.1["theme"], "light");
+        assert_eq!(
+            b.call("PUT", "/me/theme", Some(json!({ "theme": "dark" })))
+                .await
+                .0,
+            StatusCode::NO_CONTENT
+        );
+        assert_eq!(b.call("GET", "/me", None).await.1["theme"], "dark");
+        assert_eq!(
+            b.call("PUT", "/me/theme", Some(json!({ "theme": "lila" })))
+                .await
+                .0,
+            StatusCode::BAD_REQUEST
+        );
+
+        let (status, v) = b
+            .call("PUT", "/me/language", Some(json!({ "language": "en" })))
+            .await;
+        assert_eq!(status, StatusCode::OK);
+        assert_eq!(v, json!({ "language": "en", "language_setting": "en" }));
+        let me = b.call("GET", "/me", None).await.1;
+        assert_eq!(me["language"], "en");
+        assert_eq!(me["language_setting"], "en");
+        assert!(
+            me["languages"]
+                .as_array()
+                .unwrap()
+                .iter()
+                .any(|l| l["code"] == "de")
+        );
+        let (status, v) = b
+            .call("PUT", "/me/language", Some(json!({ "language": " " })))
+            .await;
+        assert_eq!(status, StatusCode::OK);
+        assert_eq!(v["language_setting"], Value::Null);
+        assert_eq!(v["language"], me["install_language"]);
+        assert_eq!(
+            b.call("PUT", "/me/language", Some(json!({ "language": "xx" })))
+                .await
+                .0,
+            StatusCode::BAD_REQUEST
+        );
+
+        // Eigenes Passwort nur mit dem bisherigen; danach enden die anderen Sitzungen
+        let other = p
+            .db()
+            .create_session(&p.user("anna", Role::User), 1, "Test")
+            .unwrap()
+            .1;
+        let change = |password: &str, current: Option<&str>| json!({ "password": password, "current": current });
+        let cases = [
+            change("neues-passwort-1", Some("falsch-falsch")),
+            change("neues-passwort-1", None),
+            change("kurz", Some("anna-passwort")),
+        ];
+        for body in cases {
+            let (status, v) = b.call("POST", "/me/password", Some(body.clone())).await;
+            assert_eq!(status, StatusCode::BAD_REQUEST, "{body}: {v}");
+        }
+        // Die erste Anmeldung hat die Registrierung per Mail bestätigt
+        assert_eq!(mails(&p, "anna@example.org").len(), 1);
+        let (status, _) = b
+            .call(
+                "POST",
+                "/me/password",
+                Some(change("neues-passwort-1", Some("anna-passwort"))),
+            )
+            .await;
+        assert_eq!(status, StatusCode::NO_CONTENT);
+        assert_eq!(
+            api(&p, "GET", "/me", Some(&other), None).await.0,
+            StatusCode::UNAUTHORIZED
+        );
+        assert_eq!(b.call("GET", "/me", None).await.0, StatusCode::OK);
+        assert_eq!(
+            mails(&p, "anna@example.org").len(),
+            2,
+            "Hinweis auf das neue Passwort"
+        );
+        assert_eq!(
+            api(&p, "POST", "/login", None, Some(login("anna-passwort")))
+                .await
+                .0,
+            StatusCode::UNAUTHORIZED
+        );
+        assert_eq!(
+            api(&p, "POST", "/login", None, Some(login("neues-passwort-1")))
+                .await
+                .0,
+            StatusCode::OK
+        );
+
+        // Die eigene Auskunft, als eigenständige Seite
+        let (status, headers, report) = b.send("GET", "/me/gdpr/report", None).await;
+        assert_eq!(status, StatusCode::OK);
+        assert_eq!(headers[header::CACHE_CONTROL], "no-store");
+        assert!(report.as_str().unwrap().contains("anna@example.org"));
     }
 }

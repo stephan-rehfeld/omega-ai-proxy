@@ -16,7 +16,7 @@ const html = fs.readFileSync(path.join(UI, 'index.html'), 'utf8').replace(/<scri
 const code = fs.readFileSync(path.join(UI, 'app.js'), 'utf8');
 
 const PAGES = {
-  admin: ['', 'keys', 'apps', 'account', 'groups', 'groupkeys', 'group/ki-praktikum', 'quota/1', 'status', 'uncensored', 'schedule', 'users', 'allkeys', 'allgroups', 'audit', 'usage', 'usage/detail', 'gdpr', 'public', 'public/nutzung', 'public/kalender'],
+  admin: ['', 'keys', 'apps', 'account', 'groups', 'groupkeys', 'group/ki-praktikum', 'quota/1', 'status', 'catalog', 'uncensored', 'schedule', 'users', 'allkeys', 'allgroups', 'audit', 'usage', 'usage/detail', 'gdpr', 'public', 'public/nutzung', 'public/kalender'],
   dozent: ['', 'keys', 'apps', 'account', 'groups', 'groupkeys', 'group/ki-praktikum', 'quota/1', 'public'],
   student: ['', 'keys', 'apps', 'account', 'quota/1', 'public'],
 };
@@ -485,6 +485,49 @@ async function flows(fail) {
     const t = text(w);
     expect(t.includes('Key angelegt') && t.includes('Key »flow-' + tag + '«') && t.includes('Gruppe angelegt'), 'Bezeichnungen fehlen');
   });
+  await step('Benutzer seitenweise, Suche beginnt wieder auf Seite 1', async () => {
+    for (let i = 0; i < 105; i++) {
+      await fetch(BASE + '/omega/api/users', { method: 'POST', headers: { Cookie: admin, 'Content-Type': 'application/json', 'X-Omega-CSRF': '1' }, body: JSON.stringify({ username: 'seite' + i + '-' + tag, role: 'user' }) });
+    }
+    const { w } = browser(admin, '#/users');
+    await settle(w);
+    expect(w.document.querySelectorAll('tbody tr').length === 50, w.document.querySelectorAll('tbody tr').length + ' Zeilen statt 50');
+    const nav = w.document.querySelector('nav.pager');
+    expect(!nav.hidden && nav.textContent.includes('Seite 1 von'), 'Leiste: ' + nav.textContent);
+    await click(w, 'Weiter ›');
+    expect(w.document.querySelector('nav.pager').textContent.includes('Seite 2 von'), 'nicht auf Seite 2');
+    const search = w.document.querySelector('input[type=search]');
+    search.value = 'seite1-' + tag;
+    search.dispatchEvent(new w.Event('input'));
+    expect(w.document.querySelectorAll('tbody tr').length === 1 && w.document.querySelector('nav.pager').hidden, 'Suche nicht auf Seite 1');
+  });
+  await step('Audit-Log: Suche beim Server, auch nach Bezeichnungen, und Blättern', async () => {
+    const { w } = browser(admin, '#/audit');
+    await settle(w);
+    const search = w.document.querySelector('input[type=search]');
+    search.value = 'Key angelegt';
+    search.dispatchEvent(new w.Event('input'));
+    await new Promise((r) => setTimeout(r, 300)); // die Suche wartet aufs Ende des Tippens
+    await settle(w);
+    const rows = [...w.document.querySelectorAll('tbody tr')];
+    expect(rows.length && rows.every((tr) => tr.textContent.includes('Key angelegt')), rows.length + ' Treffer: ' + rows.map((tr) => tr.textContent).slice(0, 3).join(' | '));
+    // Die Benutzer aus dem Schritt davor haben über 100 Einträge erzeugt
+    search.value = '';
+    search.dispatchEvent(new w.Event('input'));
+    await new Promise((r) => setTimeout(r, 300)); // die Suche wartet aufs Ende des Tippens
+    await settle(w);
+    // Die letzte Leiste gehört zum Audit-Log, die erste zum Postausgang
+    const auditNav = () => [...w.document.querySelectorAll('nav.pager')].pop();
+    const nav = auditNav();
+    expect(!nav.hidden, 'keine Blätterleiste');
+    expect(nav.textContent.includes('Einträge 1–100'), 'Leiste: ' + nav.textContent);
+    const first = w.document.querySelector('tbody tr').textContent;
+    [...nav.querySelectorAll('button')].find((b) => b.textContent.includes('Weiter')).click();
+    await settle(w);
+    const nav2 = auditNav();
+    expect(nav2.textContent.includes('Einträge 101–'), 'Leiste nach Weiter: ' + nav2.textContent);
+    expect(w.document.querySelector('tbody tr').textContent !== first, 'gleiche Seite nach Weiter');
+  });
   await step('admin löscht alte Metadaten (älter als 3650 Tage, also nichts)', async () => {
     const { w } = browser(admin, '#/audit');
     await settle(w);
@@ -611,6 +654,38 @@ async function flows(fail) {
     expect($(w, '.secret code'), 'Key wird nicht angezeigt: ' + summary(w).errorsOnPage.join());
     const row = [...w.document.querySelectorAll('tr')].find((tr) => tr.textContent.includes('unc-' + tag));
     expect(row && row.querySelector('.chip.uncensored'), 'kein Label am Key');
+  });
+  await step('admin legt im Modellkatalog Modalitäten und Zweck fest, student sieht sie unter Endpunkte', async () => {
+    const { w } = browser(admin, '#/catalog');
+    await settle(w);
+    const row = () => [...w.document.querySelectorAll('tbody tr')].find((tr) => tr.textContent.includes('smollm2:135m'));
+    expect(row() && row().textContent.includes('erkannt'), 'smollm2:135m nicht erkannt: ' + (row() || {}).textContent);
+    await click(w, 'Bearbeiten', 'smollm2:135m');
+    expect($(w, '.overlay .dialog'), 'Bearbeiten öffnet kein Overlay');
+    expect($(w, '.dialog .tog[data-mod="text"] .det'), 'Text ist nicht als erkannt markiert');
+    $(w, '.dialog .tog[data-mod="image"]').dispatchEvent(new w.MouseEvent('click', { bubbles: true }));
+    expect($(w, '#catalog-purpose-de') && $(w, '#catalog-purpose-en'), 'nicht je Sprache ein Feld für den Zweck');
+    set(w, '#catalog-purpose-de', 'Kleines Testmodell ' + tag);
+    set(w, '#catalog-purpose-en', 'Small test model ' + tag);
+    await click(w, 'Speichern');
+    expect(!$(w, '.overlay'), 'Overlay bleibt offen: ' + ($(w, '.dialog .notice.error') || {}).textContent);
+    expect(text(w).includes('smollm2:135m gespeichert'), 'nicht gespeichert: ' + summary(w).errorsOnPage.join());
+    expect(row().textContent.includes('Kleines Testmodell ' + tag) && row().textContent.includes('von Hand'), 'Zeile: ' + row().textContent);
+    const st = browser(student, '#/keys').w;
+    await settle(st);
+    const item = () => [...st.document.querySelectorAll('.model-list li')].find((li) => li.textContent.includes('ollama/smollm2:135m'));
+    expect(item() && item().querySelector('.purpose').textContent === 'Kleines Testmodell ' + tag, 'kein Zweck unter Endpunkte');
+    expect(item().querySelector('.mio').textContent.includes('Eingabe: Text, Bild; Ausgabe: Text'), 'Modalitäten: ' + item().querySelector('.mio').textContent);
+    const images = [...st.document.querySelectorAll('.fchip')].find((b) => b.textContent === 'Verstehen Bilder');
+    expect(images, 'kein Filter für Bilder');
+    images.dispatchEvent(new st.MouseEvent('click', { bubbles: true }));
+    const shown = [...st.document.querySelector('.model-list').children];
+    expect(shown.length >= 1 && shown.every((li) => li.querySelector('.mio').textContent.includes('Bild')), shown.length + ' Modelle nach Filter');
+    // Zurück auf die Erkennung, damit der Test wiederholbar bleibt
+    await click(w, 'Bearbeiten', 'smollm2:135m');
+    expect($(w, '#catalog-purpose-en').value === 'Small test model ' + tag, 'englischer Zweck nicht gespeichert');
+    await click(w, 'Auf Erkennung zurücksetzen');
+    expect(row().textContent.includes('erkannt') && !row().textContent.includes('von Hand'), 'nicht zurückgesetzt: ' + row().textContent);
   });
   await step('admin nimmt Markierung und Erlaubnis zurück', async () => {
     const { w } = browser(admin, '#/uncensored');

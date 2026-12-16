@@ -879,4 +879,210 @@ mod tests {
             "{\"prompt\":\"kurz\"}".chars().take(10).collect::<String>()
         );
     }
+
+    /// Datenbank mit Benutzer, Key und Tresor in einem eigenen Verzeichnis
+    fn setup() -> (Db, Vault, i64, i64, std::path::PathBuf) {
+        let dir = std::env::temp_dir().join(format!("omega-rec-{}", rand::random::<u64>()));
+        std::fs::create_dir_all(&dir).unwrap();
+        let db = Db::open(":memory:").unwrap();
+        let vault = Vault::load_or_create(dir.join("master.key").to_str().unwrap()).unwrap();
+        let uid = db
+            .create_user("system", "nutzer", None, crate::accounts::Role::User)
+            .unwrap();
+        let (key, _) = db
+            .create_key("system", "k", false, None, Some(uid))
+            .unwrap();
+        (db, vault, uid, key, dir)
+    }
+
+    fn capture(recording_id: i64, seq: i64) -> Capture {
+        Capture {
+            recording_id,
+            seq,
+            at: Local::now(),
+            endpoint: "ollama /api/chat".into(),
+            model: Some("m".into()),
+            request: b"{}".to_vec(),
+            response: b"{}".to_vec(),
+            limit: 1000,
+        }
+    }
+
+    #[test]
+    fn broken_master_keys_are_refused() {
+        let dir = std::env::temp_dir().join(format!("omega-vault-{}", rand::random::<u64>()));
+        std::fs::create_dir_all(&dir).unwrap();
+        let path = dir.join("master.key");
+        std::fs::write(&path, "kein hex\n").unwrap();
+        let err = Vault::load_or_create(path.to_str().unwrap()).err().unwrap();
+        assert!(format!("{err:#}").contains("kein Hex"), "{err:#}");
+        std::fs::write(&path, format!("{}\n", hex::encode([7u8; 16]))).unwrap();
+        let err = Vault::load_or_create(path.to_str().unwrap()).err().unwrap();
+        assert!(format!("{err:#}").contains("32 Byte"), "{err:#}");
+        // Ein gültiger Schlüssel wird gelesen, nicht ersetzt
+        std::fs::write(&path, format!("{}\n", hex::encode([7u8; 32]))).unwrap();
+        let vault = Vault::load_or_create(path.to_str().unwrap()).unwrap();
+        assert_eq!(vault.master, [7u8; 32]);
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn short_or_damaged_secrets_do_not_open() {
+        let vault = Vault { master: random() };
+        assert!(vault.open_secret(&[0u8; NONCE - 1]).is_err(), "zu kurz");
+        let sealed = vault.seal_secret(b"geheim");
+        assert_eq!(vault.open_secret(&sealed).unwrap(), b"geheim");
+        // Ein Schlüssel der Aufzeichnung, der nicht 32 Byte lang ist
+        let err = vault.data_key(&vault.seal_secret(b"kurz")).unwrap_err();
+        assert!(err.to_string().contains("beschädigt"), "{err}");
+    }
+
+    #[test]
+    fn thinking_is_assembled_separately() {
+        let ollama = b"{\"message\":{\"thinking\":\"Hm\",\"content\":\"\"},\"done\":false}\n\
+                       {\"message\":{\"thinking\":\"m.\",\"content\":\"Ja\"},\"done\":true}\n";
+        let v = assemble(ollama);
+        assert_eq!(
+            (v["thinking"].as_str(), v["content"].as_str()),
+            (Some("Hmm."), Some("Ja"))
+        );
+        let openai = b"data: {\"choices\":[{\"delta\":{\"reasoning_content\":\"Also\"}}]}\n\n";
+        assert_eq!(assemble(openai)["thinking"], "Also");
+        // Ohne Denken kein leeres Feld
+        let plain = b"{\"response\":\"a\",\"done\":false}\n{\"response\":\"b\",\"done\":true}\n";
+        assert!(assemble(plain).get("thinking").is_none());
+    }
+
+    #[test]
+    fn phases_of_a_recording() {
+        let rec = |ended_at, ready_until, deleted_at| Recording {
+            id: 1,
+            key_id: 1,
+            user_id: 1,
+            count: 3,
+            written: 1,
+            expires_at: 100,
+            ended_at,
+            end_reason: None,
+            ready_until,
+            deleted_at,
+        };
+        assert_eq!(rec(None, None, None).phase(50), "recording");
+        assert_eq!(rec(Some(60), Some(200), None).phase(100), "ready");
+        assert_eq!(rec(Some(60), Some(200), Some(90)).phase(100), "deleted");
+        // Bereitstellung vorbei, aber noch nicht weggeräumt
+        let expired = rec(Some(60), Some(80), None);
+        assert_eq!(expired.phase(100), "expired");
+        assert_eq!(expired.state(100), "abgelaufen");
+        assert_eq!(rec(Some(60), None, Some(90)).state(100), "gelöscht");
+    }
+
+    #[test]
+    fn entries_after_the_end_are_discarded() {
+        let (db, vault, uid, key, dir) = setup();
+        let cfg = RecordingConfig::default();
+        let id = db
+            .start_recording("system", key, uid, 2, &cfg, &vault)
+            .unwrap();
+        let (rec, seq) = db.reserve_recording(key).unwrap().unwrap();
+        assert_eq!((rec, seq), (id, 1));
+        db.end_recording("nutzer", id, "vom Benutzer beendet", &cfg)
+            .unwrap();
+        let ends = |db: &Db| {
+            db.audit_log(100)
+                .unwrap()
+                .iter()
+                .filter(|e| e.2 == "recording.end")
+                .count()
+        };
+        // Ein zweites Ende ändert nichts mehr
+        db.end_recording("system", id, "Höchstdauer erreicht", &cfg)
+            .unwrap();
+        assert_eq!(ends(&db), 1);
+        let r = db.recording(id).unwrap().unwrap();
+        assert_eq!(r.end_reason.as_deref(), Some("vom Benutzer beendet"));
+        // Die Antwort kommt erst nach dem Ende: verworfen, ohne Fehler
+        let c = capture(id, seq);
+        db.write_recording_entry(&c, &c.entry(200, false), &cfg, &vault)
+            .unwrap();
+        assert!(db.recording_lines(id, &vault).unwrap().is_empty());
+        assert_eq!(db.recording(id).unwrap().unwrap().written, 0);
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn skipped_entries_count_towards_the_end() {
+        let (db, vault, uid, key, dir) = setup();
+        let cfg = RecordingConfig::default();
+        let id = db
+            .start_recording("system", key, uid, 2, &cfg, &vault)
+            .unwrap();
+        let (_, first) = db.reserve_recording(key).unwrap().unwrap();
+        let (_, second) = db.reserve_recording(key).unwrap().unwrap();
+        assert!(
+            db.reserve_recording(key).unwrap().is_none(),
+            "alle Plätze vergeben"
+        );
+        let c = capture(id, first);
+        db.write_recording_entry(&c, &c.entry(200, false), &cfg, &vault)
+            .unwrap();
+        // Der zweite Eintrag ließ sich nicht speichern; die Aufzeichnung endet trotzdem
+        db.skip_recording_entry(&capture(id, second), &cfg).unwrap();
+        let r = db.recording(id).unwrap().unwrap();
+        assert_eq!(r.written, 2);
+        assert_eq!(r.end_reason.as_deref(), Some("alle Anfragen aufgezeichnet"));
+        assert_eq!(db.recording_lines(id, &vault).unwrap().len(), 1);
+        // Nach dem Ende zählt ein übersprungener Eintrag nicht mehr
+        db.skip_recording_entry(&capture(id, 3), &cfg).unwrap();
+        assert_eq!(db.recording(id).unwrap().unwrap().written, 2);
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn deleted_or_unknown_recordings_cannot_be_read() {
+        let (db, vault, uid, key, dir) = setup();
+        let cfg = RecordingConfig::default();
+        assert!(db.recording_lines(99, &vault).is_err(), "gibt es nicht");
+        let id = db
+            .start_recording("system", key, uid, 1, &cfg, &vault)
+            .unwrap();
+        db.end_recording("system", id, "test", &cfg).unwrap();
+        db.delete_recording("nutzer", id, "heruntergeladen")
+            .unwrap();
+        let err = db.recording_lines(id, &vault).unwrap_err();
+        assert!(format!("{err:#}").contains("gelöscht"), "{err:#}");
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn expired_download_is_deleted_once() {
+        let (db, vault, uid, key, dir) = setup();
+        let cfg = RecordingConfig::default();
+        let id = db
+            .start_recording("system", key, uid, 1, &cfg, &vault)
+            .unwrap();
+        db.end_recording("system", id, "test", &cfg).unwrap();
+        db.recording_downloaded("nutzer", id, true).unwrap();
+        // Heruntergeladen vor der Frist und Bereitstellung abgelaufen
+        db.conn()
+            .execute(
+                "UPDATE recordings SET downloaded_at = downloaded_at - ?1, ready_until = 0",
+                params![DOWNLOAD_GRACE_SECS + 1],
+            )
+            .unwrap();
+        db.sweep_recordings(&cfg).unwrap();
+        let deletes: Vec<String> = db
+            .audit_log(100)
+            .unwrap()
+            .into_iter()
+            .filter(|e| e.2 == "recording.delete")
+            .map(|e| e.3)
+            .collect();
+        assert_eq!(deletes.len(), 1, "{deletes:?}");
+        assert!(
+            deletes[0].contains("Bereitstellung abgelaufen"),
+            "{deletes:?}"
+        );
+        let _ = std::fs::remove_dir_all(&dir);
+    }
 }

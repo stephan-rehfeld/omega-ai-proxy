@@ -284,6 +284,11 @@ Under `/openai-api/v1` a client reaches all models of all engines with one base 
   writes it.
 - Errors always come in the OpenAI API format (`{"error": {"message", "type", "code"}}`), including
   those of the key check and the quota messages for Ollama models.
+- What a model understands and produces (see [Model catalog](#model-catalog)) is in the list
+  under `architecture`, as with OpenRouter: `{"input_modalities": ["text", "image"],
+  "output_modalities": ["text"]}` (embedding models with `"embeddings"`); the purpose as
+  `description`, in the language from `Accept-Language`, otherwise in the installation
+  language. Both are missing as long as they are unknown.
 - Other endpoints do not exist there (404), because not all engines offer them; `/ollama`,
   `/llamacpp` and `/vllm` remain for that.
 
@@ -329,10 +334,12 @@ omega-proxy --as mueller key create laptop --quota 1
   from the directory.
 - Blocked and deactivated users are rejected with their keys (401).
 - With `[ldap]` the proxy compares the accounts with the directory once a day: if a person is
-  missing there, their account is deactivated — sign-in, sessions and keys then fail. Neither
-  sign-in nor the comparison reactivates a deactivated account; only an administrator does that
-  (`user activate`). The comparison does not check administrators and `first_admin`, so that
-  nobody locks themselves out.
+  missing there, their account is deactivated — sign-in, sessions and keys then fail. Once they
+  are back in the directory, the next comparison reactivates the account; an account deactivated
+  by hand is reactivated only by an administrator (`user activate`). If more than half of the
+  checked accounts are missing at once, the comparison changes nothing and reports an error in
+  the directory. The comparison does not check administrators and `first_admin`, so that nobody
+  locks themselves out. `omega-proxy --as admin ldap reconcile` compares right away.
 - A group quota applies only as long as the key's owner is a member; afterwards the key gets 403.
 
 ## Quotas
@@ -503,6 +510,37 @@ everything in the audit log.
 - Marking, permissions, quotas and keys, including purpose and kind of confirmation, are in the
   audit log, as are failed confirmations. Failed attempts count as for sign-in.
 
+## Model catalog
+
+The "Model catalog" page (administration) shows for every offered model what it understands as
+**input** (text, image, video, audio), what it produces as **output** (text, embedding, image,
+audio) and what it is meant for (**purpose**, one short sentence of up to 120 characters per
+language; if a language is missing, the text in the installation language is used).
+Everyone signed in sees this under "Endpoints" on the API keys page: the modalities as icons
+(input on the left, output on the right), the purpose below the name and filters such as
+"Understand images" or "Embeddings". Clients find it in `GET /openai-api/v1/models`.
+
+The engines suggest input and output; the proxy asks about new models once a minute, "Detect all
+again" asks about all of them right away:
+
+| Engine | Source | When |
+|---|---|---|
+| Ollama | `capabilities` from `/api/show` (`vision` → image, `audio` → audio, `embedding` → embedding) | without loading the model |
+| llama.cpp | `modalities` from `/props?model=…` (`vision`, `audio`) | only while the model is loaded; otherwise the router might load it to answer |
+| vLLM | The agent reads the model's `config.json` (`architectures`, `vision_config`, `audio_config`) and recognises embedding models by `--task embed` or `--runner pooling` | once the file exists: in the model directory if the command names a path, otherwise in the Hugging Face cache (`HF_HUB_CACHE`, `HF_HOME/hub`, `~/.cache/huggingface/hub`) |
+
+- "Edit" opens a dialog with input, output and one field per language for the purpose. What an
+  administrator sets there applies instead of the detection ("by hand"); a green
+  dot shows what the engine detected. If the selection matches the detection or is reset, the
+  detection applies again, and later detections take effect.
+- Without detection (older Ollama, a llama.cpp model that has never been loaded, vLLM in a
+  container or an older agent) the model is shown as "unknown" until someone enters the
+  modalities by hand.
+- For vLLM the proxy goes by the architectures: Qwen2/2.5/3-VL, LLaVA-OneVision, InternVL and
+  similar ones also understand video, Whisper only audio. If an instance is restricted with
+  `--limit-mm-per-prompt`, the proxy does not see that; adjust it by hand.
+- Changes are in the audit log (`model.info`).
+
 ## Schedule
 
 Pins, exclusive use and model windows are kept in one shared schedule. Every entry applies
@@ -662,7 +700,7 @@ Administrators find both in the interface under "GDPR", on the command line unde
 
 At `http://server:8000/omega/` (a browser on `/` is redirected there; Ollama clients still get the
 Ollama API on `/`). Pages: overview, API keys with recording, account, groups and quotas, machines
-and models, schedule, users, audit log with deletion of old metadata and outbox, public dashboard
+and models, model catalog, schedule, users, audit log with deletion of old metadata and outbox, public dashboard
 with the read-only schedule. The navigation depends on the role.
 
 - HTML, CSS, JavaScript and the fonts (IBM Plex, SIL Open Font License) are embedded in the
@@ -810,6 +848,8 @@ curl -H "Authorization: Bearer omega-session-…" http://server:8000/omega/api/m
 | `GET, POST /keys`, `DELETE /keys/{id}`, `PUT /keys/{id}/quota` | keys; an uncensored key with `"uncensored": true`, `"purpose"` and, for users and group managers, `"confirm": {"code": "123456"}` or `{"id", "credential"}` from `POST /me/confirm/passkey` |
 | `POST /me/confirm/passkey` | start a confirmation with a passkey (challenge for `confirm`) |
 | `GET /uncensored`, `PUT /uncensored/models {"model", "uncensored"}`, `PUT /uncensored/lecturers/{name} {"uncensored"}` | uncensored models and permission for group managers (administrators) |
+| `GET /models` | offered models with machines, memory, `input`, `output` and `purpose` in the language of the request (everyone signed in) |
+| `GET /catalog`, `PUT /catalog {"model", "input", "output", "purposes": {"de": "…", "en": "…"}}`, `POST /catalog/detect` | model catalog: with detection (`detected`), `manual` and the purpose per language (`purposes`); `input` and `output` both `null` means the detection applies (administrators) |
 | `GET, POST /quotas`, `GET, DELETE /quotas/{id}` | quotas; uncensored with `"uncensored": true, "purpose": "…"` |
 | `GET, POST /schedule`, `PUT, DELETE /schedule/{id}` | schedule (administrators; change only their own entries) |
 | `GET, POST /recordings`, `POST /recordings/stop`, `GET /recordings/{id}/download` | recordings (owner only) |
@@ -817,6 +857,7 @@ curl -H "Authorization: Bearer omega-session-…" http://server:8000/omega/api/m
 | `POST /me/password {"password", "current"}` | change your own password (`current` is the existing one) |
 | `POST /login/register {"username", "email", "password"}`, `POST /login/confirm {"token", "password"}` | local registration and its confirmation by mail, without sign-in |
 | `GET /status`, `GET /audit`, `GET /outbox`, `POST /usage/prune` | operations (administrators) |
+| `GET /audit?limit=100&offset=0&q=…` | audit log in pages, newest first; `q` searches who, action and details |
 | `GET /usage/daily?days=30` | requests and tokens of all users per day, for the usage page (administrators) |
 | `GET /usage/top?days=30&limit=10` | top users by requests and tokens, for the usage page (administrators) |
 | `GET /usage/wait?days=30` | waiting time in the queue (minimum, maximum, average, median in ms), in total and separately for loading the model and waiting for other requests, for the usage page (administrators) |
@@ -1036,7 +1077,10 @@ configuration; if unset, it searches by itself and writes the source to the log 
   Ollama and llama.cpp whose location it does not know are counted too; before loading it checks
   again with the agent whether enough is free and otherwise reports which card lacks how much. If
   a request's waiting time runs out because of that, the response to the client also names the
-  cards and the missing memory (503) instead of just "busy".
+  cards and the missing memory (503) instead of just "busy". If the model never fits, not even on
+  an empty machine (its memory plus `min_free_mb` exceeds the machine, or its share per card
+  exceeds the card), this also appears as `model.too_large` in the audit log and the journal:
+  usually `memory_mb` in `agent.toml` is set too high.
 - If a source is set, only it applies; if it does not work, the agent reports an error instead of
   silently taking another one.
 
@@ -1045,7 +1089,7 @@ The agent's interface (all with `Authorization: Bearer <token>`):
 | Endpoint | Purpose |
 |---|---|
 | `GET /v1/memory` | total and used memory |
-| `GET /v1/vllm` | instances with state (`stopped`, `starting`, `running`, `stopping`, `failed`) |
+| `GET /v1/vllm` | instances with state (`stopped`, `starting`, `running`, `stopping`, `failed`) and, once the model's `config.json` can be found, `model` (`architectures`, `sub_configs`, `pooling`) for the [model catalog](#model-catalog) |
 | `POST /v1/vllm/start` `{"name": …}` | start an instance; ready as soon as its `/health` answers |
 | `POST /v1/vllm/stop` `{"name": …}` | stop an instance; answers when the process has ended |
 

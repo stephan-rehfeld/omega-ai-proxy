@@ -12,9 +12,9 @@ import time
 import urllib.request
 
 sys.path.insert(0, os.path.dirname(os.path.abspath(__file__)))
-from common import P, check, failures  # noqa: E402
+from common import BIN_DIR, P, check, failures  # noqa: E402
 
-BIN = "../../target/debug/omega-proxy"
+BIN = f"{BIN_DIR}/omega-proxy"
 SECRET = "GEHEIMNIS-4711"
 
 
@@ -65,7 +65,7 @@ def counters(quota_id):
 
 
 def rows(quota_id):
-    return db("SELECT count(*), coalesce(sum(prompt_tokens + completion_tokens), 0) FROM usage "
+    return db("SELECT count(*), coalesce(sum(coalesce(prompt_tokens, 0) + coalesce(completion_tokens, 0)), 0) FROM usage "
               "WHERE quota_id = ? AND model IS NOT NULL", quota_id)[0]
 
 
@@ -81,7 +81,7 @@ check(st1 == 200 and st2 == 200 and len(native) == 2 and all(p and c for _, p, c
       "/completion zählt Token, gestreamt und nicht gestreamt")
 check(counters(qz) == rows(qz), f"Zähler {counters(qz)} = Einzeleinträge {rows(qz)}")
 
-print("2) Abbrüche: die Anfrage zählt, ihre Token nur, soweit schon gemeldet")
+print("2) Abbrüche: die Anfrage zählt, als Ausgabe die schon gestreamten Stücke")
 before = counters(qz)
 st, data = post("/api/generate", {"model": "smollm2:135m", "prompt": "Write a long story", "options": {"num_predict": 400}},
                 KZ, read=300)
@@ -92,8 +92,12 @@ time.sleep(3)
 aborted = db("SELECT engine, path, aborted, prompt_tokens, completion_tokens FROM usage WHERE quota_id = ? "
              "ORDER BY id DESC LIMIT 2", qz)
 print(f"      {aborted}; Zähler vorher {before}, nachher {counters(qz)}")
-check(all(a == 1 and p is None and c is None for _, _, a, p, c in aborted), "beide früh abgebrochen: ohne Token gespeichert")
-check(counters(qz) == (before[0] + 2, before[1]), "zwei Anfragen mehr, keine Token mehr")
+# Vor dem Ende des Stroms fehlen die Token-Zahlen der Engine; die Stücke, die schon beim Client
+# waren, zählen als Ausgabe (höchstens so viele, wie angefordert waren)
+check(len(aborted) == 2 and all(a == 1 and p is None and c and 0 < c < 400 for _, _, a, p, c in aborted),
+      "beide früh abgebrochen: ohne Eingabetoken, Ausgabe aus den gestreamten Stücken geschätzt")
+check(counters(qz) == (before[0] + 2, before[1] + sum(c for *_, c in aborted)),
+      "zwei Anfragen mehr, Token nur die geschätzte Ausgabe")
 check(counters(qz) == rows(qz), "Zähler weiter gleich den Einzeleinträgen")
 
 print("3) Aufzeichnung: nur für eigene Keys, mit Grenzen")

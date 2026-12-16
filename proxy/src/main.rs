@@ -14,6 +14,7 @@ mod init;
 mod ldap;
 mod mail;
 mod metrics;
+mod modalities;
 mod months;
 mod openai_api;
 mod quota;
@@ -23,6 +24,8 @@ mod routes;
 mod schedule;
 mod scheduler;
 mod service;
+#[cfg(test)]
+mod testkit;
 mod ui;
 mod uncensored;
 
@@ -114,6 +117,8 @@ enum LdapCommand {
     Search { query: Vec<String> },
     /// Check sign-in; the password is read from standard input
     Login { username: String },
+    /// Compare the accounts with the directory now, as the proxy does daily
+    Reconcile,
 }
 
 #[derive(Subcommand)]
@@ -527,7 +532,7 @@ async fn main() -> Result<()> {
         Command::Recording(cmd) => cli::recording(&db, &actor, &config.recording, cmd),
         Command::Session(cmd) => cli::session(&db, &actor, cmd),
         Command::Engines => cli::engines(config, db, &actor).await,
-        Command::Ldap(cmd) => cli::ldap(&config, &actor, cmd).await,
+        Command::Ldap(cmd) => cli::ldap(&config, &db, &actor, cmd).await,
         Command::Outbox(OutboxCommand::List) => {
             actor.require(accounts::Role::Admin)?;
             for mail in db.outbox()? {
@@ -661,6 +666,7 @@ async fn serve(config: Config, db: Arc<Db>) -> Result<()> {
     let sched = Scheduler::new(config.nodes, config.scheduler, db.clone())?;
     sched.spawn_reconciler();
     sched.spawn_schedule_watcher();
+    modalities::spawn_detector(sched.clone(), db.clone());
     let http = reqwest::Client::builder()
         .connect_timeout(Duration::from_secs(5))
         // Nur die konfigurierten Rechner, nie ein Proxy aus HTTP_PROXY und Co.: sonst liefen Prompts

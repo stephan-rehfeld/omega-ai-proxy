@@ -92,6 +92,10 @@ const GERMAN: &[(&str, &str)] = &[
         "Anmeldung prüfen; das Passwort wird von der Standardeingabe gelesen",
     ),
     (
+        "Compare the accounts with the directory now, as the proxy does daily",
+        "Konten jetzt mit dem Verzeichnis abgleichen, wie es der Proxy täglich tut",
+    ),
+    (
         "Create a session; the token is shown only once",
         "Sitzung anlegen; das Token wird nur einmal angezeigt",
     ),
@@ -396,6 +400,27 @@ mod tests {
         assert!(
             help.contains("Aufruf:") && help.contains("Befehle"),
             "{help}"
+        );
+    }
+
+    #[test]
+    fn long_help_is_translated_too() {
+        let (en, de) = GERMAN[0];
+        let cmd = Command::new("x").about(en).long_about(en);
+        // Ohne Deutsch bleibt alles, wie es ist
+        let same = localize(cmd.clone(), false);
+        assert_eq!(
+            same.get_long_about().map(|a| a.to_string()),
+            Some(en.to_string())
+        );
+        let german = localize(cmd, true);
+        assert_eq!(
+            german.get_about().map(|a| a.to_string()),
+            Some(de.to_string())
+        );
+        assert_eq!(
+            german.get_long_about().map(|a| a.to_string()),
+            Some(de.to_string())
         );
     }
 }

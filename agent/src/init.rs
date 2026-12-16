@@ -66,10 +66,53 @@ const AGENT_TOML: &str = "/etc/omega/agent.toml";
 const AGENT_ENV: &str = "/etc/omega/agent.env";
 const TOKEN_PLACEHOLDER: &str = "TOKEN-FROM-AGENT-ENV";
 
+/// Wo die Einrichtung nach Ollama und den Dateien des Pakets sucht. Die Umgebungsvariablen gibt
+/// es für die Systemtests (tests/multispark/init_test.py); im Betrieb gelten die Vorgaben.
+fn local(var: &str, default: &str) -> String {
+    std::env::var(var)
+        .ok()
+        .filter(|v| !v.is_empty())
+        .unwrap_or_else(|| default.to_string())
+}
+
+/// Was die Einrichtung vom System nimmt: Rechte, Paket, Dateien des Pakets, Ollama, Name des
+/// Rechners und Speicher. Im Betrieb aus [`Env::system`]; die Tests geben es vor, statt die
+/// Umgebung des Prozesses zu ändern oder sich auf die Karten des Rechners zu verlassen.
+struct Env {
+    root: bool,
+    package: bool,
+    agent_env: String,
+    agent_toml: String,
+    ollama_url: String,
+    host: String,
+    /// Speicher und Karten; ohne Angabe liest die Einrichtung sie wie der Agent (erst dann,
+    /// wenn sie gebraucht werden)
+    memory: Option<Result<memory::Memory>>,
+}
+
+impl Env {
+    fn system() -> Self {
+        Self {
+            root: is_root(),
+            // OMEGA_TEST_PACKAGE: wie mit installiertem Paket, für die Systemtests ohne Root
+            package: std::env::var_os("OMEGA_TEST_PACKAGE").is_some()
+                || (Path::new(ETC).is_dir() && group_id("omega-agent").is_some()),
+            agent_env: local("OMEGA_TEST_AGENT_ENV", AGENT_ENV),
+            agent_toml: local("OMEGA_TEST_AGENT_TOML", AGENT_TOML),
+            ollama_url: local("OMEGA_TEST_OLLAMA_URL", "http://127.0.0.1:11434"),
+            host: hostname(),
+            memory: None,
+        }
+    }
+}
+
 struct Ask {
     preset: HashMap<String, String>,
     interactive: bool,
     yes: bool,
+    /// Woher die Antworten kommen: ohne Angabe von stdin, in Tests Zeile für Zeile aus einem
+    /// vorgegebenen Text
+    input: Option<Box<dyn BufRead + Send>>,
 }
 
 impl Ask {
@@ -88,6 +131,7 @@ impl Ask {
             preset,
             interactive: std::io::stdin().is_terminal() && std::io::stdout().is_terminal(),
             yes: args.yes,
+            input: None,
         })
     }
 
@@ -110,7 +154,11 @@ impl Ask {
                 }
                 std::io::stdout().flush()?;
                 let mut line = String::new();
-                if std::io::stdin().lock().read_line(&mut line)? == 0 {
+                let read = match &mut self.input {
+                    Some(input) => input.read_line(&mut line)?,
+                    None => std::io::stdin().lock().read_line(&mut line)?,
+                };
+                if read == 0 {
                     bail!(l!("Eingabe beendet", "input ended"));
                 }
                 let input = line.trim();
@@ -135,6 +183,17 @@ impl Ask {
                 "answer missing: --set {name}=… ({question})"
             )),
         }
+    }
+
+    /// Wie [`Self::yes_no`], aber eine Antwort aus --set gilt für jede Frage mit diesem
+    /// Schlüssel, etwa `ersetzen` für jede vorhandene Datei
+    fn yes_no_each(&mut self, key: &str, question: &str, default: bool) -> Result<bool> {
+        let preset = self.preset.get(key).cloned();
+        let answer = self.yes_no(key, question, default);
+        if let Some(v) = preset {
+            self.preset.insert(key.to_string(), v);
+        }
+        answer
     }
 
     fn yes_no(&mut self, key: &str, question: &str, default: bool) -> Result<bool> {
@@ -261,7 +320,7 @@ fn write_file(
                 "  {}",
                 l!("gesichert: {}", "backed up: {}", backup.display())
             );
-        } else if !ask.yes_no(
+        } else if !ask.yes_no_each(
             "ersetzen",
             &l!(
                 "{} gibt es schon. Ersetzen?",
@@ -317,8 +376,12 @@ fn write_file(
 
 pub async fn run(args: InitArgs) -> Result<()> {
     let mut ask = Ask::new(&args)?;
-    let root = is_root();
-    let package = Path::new(ETC).is_dir() && group_id("omega-agent").is_some();
+    setup(&args, &mut ask, Env::system()).await
+}
+
+/// Der Ablauf nach dem Einlesen der Schalter: Fragen, Prüfung, Schreiben
+async fn setup(args: &InitArgs, ask: &mut Ask, env: Env) -> Result<()> {
+    let (root, package) = (env.root, env.package);
     println!(
         "{}\n",
         l!(
@@ -375,7 +438,8 @@ pub async fn run(args: InitArgs) -> Result<()> {
     };
 
     // Token: aus agent.env, sonst neu
-    let (token, token_new) = match std::fs::read_to_string(AGENT_ENV) {
+    let agent_env = &env.agent_env;
+    let (token, token_new) = match std::fs::read_to_string(agent_env) {
         Ok(text) => match parse_agent_env(&text) {
             Some(t) => (t, false),
             None => (random_token()?, true),
@@ -385,8 +449,8 @@ pub async fn run(args: InitArgs) -> Result<()> {
             println!(
                 "{}",
                 l!(
-                    "{AGENT_ENV} ist ohne Root-Rechte nicht lesbar; das Token steht nachher als Platzhalter da.",
-                    "{AGENT_ENV} is not readable without root privileges; the token appears as a placeholder."
+                    "{agent_env} ist ohne Root-Rechte nicht lesbar; das Token steht nachher als Platzhalter da.",
+                    "{agent_env} is not readable without root privileges; the token appears as a placeholder."
                 )
             );
             (TOKEN_PLACEHOLDER.to_string(), false)
@@ -394,7 +458,10 @@ pub async fn run(args: InitArgs) -> Result<()> {
     };
 
     // Speicher und Karten, wie der Agent sie melden würde
-    let found = memory::read(memory::Source::Auto, None).await;
+    let found = match env.memory {
+        Some(m) => m,
+        None => memory::read(memory::Source::Auto, None).await,
+    };
     let mut gpus = None;
     match &found {
         Ok(m) => {
@@ -456,7 +523,7 @@ pub async fn run(args: InitArgs) -> Result<()> {
         ),
     }
 
-    let host = hostname();
+    let host = &env.host;
     let name = ask.text(
         "name",
         &l!(
@@ -484,7 +551,7 @@ pub async fn run(args: InitArgs) -> Result<()> {
             "Unter welchem Namen oder welcher Adresse erreicht der Proxy diesen Rechner?",
             "Under which name or address does the proxy reach this machine?"
         ),
-        Some(&host),
+        Some(host),
         |v| {
             if v.is_empty() || v.contains(['/', ' ']) {
                 Err(l!(
@@ -523,7 +590,7 @@ pub async fn run(args: InitArgs) -> Result<()> {
         .redirect(reqwest::redirect::Policy::none())
         .build()?;
     let ollama_here = http
-        .get("http://127.0.0.1:11434/api/tags")
+        .get(format!("{}/api/tags", env.ollama_url))
         .timeout(Duration::from_secs(2))
         .send()
         .await
@@ -546,7 +613,7 @@ pub async fn run(args: InitArgs) -> Result<()> {
 
     // Schreiben
     let (agent_toml, write_env) = if in_place || package {
-        let base = std::fs::read_to_string(AGENT_TOML)
+        let base = std::fs::read_to_string(&env.agent_toml)
             .unwrap_or_else(|_| "log_dir = \"/var/log/omega-agent\"\n".to_string());
         (
             update_agent_toml(&base, &listen, gpus.as_deref()),
@@ -600,7 +667,7 @@ pub async fn run(args: InitArgs) -> Result<()> {
         in_place,
         toml_mode,
         None,
-        &mut ask,
+        ask,
     )?;
     if write_env {
         write_file(
@@ -609,7 +676,7 @@ pub async fn run(args: InitArgs) -> Result<()> {
             in_place,
             secret_mode,
             Some("omega-agent"),
-            &mut ask,
+            ask,
         )?;
     }
     if !memory_written {
@@ -683,7 +750,7 @@ pub async fn run(args: InitArgs) -> Result<()> {
         "Enter at the proxy in /etc/omega/config.toml (or run \"sudo omega-proxy init\" there again) and restart the proxy:\n     {node}"
     ));
     let from = if proxy_ip.is_empty() {
-        l!("der Adresse des Proxys", "the proxy's address")
+        l!("die Adresse des Proxys", "the proxy's address")
     } else {
         proxy_ip.clone()
     };
@@ -757,5 +824,519 @@ mod tests {
         assert_eq!(t.len(), 48);
         assert!(t.bytes().all(|b| b.is_ascii_hexdigit()));
         assert_ne!(t, random_token().unwrap());
+    }
+
+    // ---------- Fragen mit vorgegebener Eingabe ----------
+
+    /// Der Text in der Sprache der Tests: Die des Agenten kommt aus der Locale des Systems
+    fn t<'a>(de: &'a str, en: &'a str) -> &'a str {
+        if crate::lang::english() { en } else { de }
+    }
+
+    fn args(set: &[&str], yes: bool, output: Option<&Path>) -> InitArgs {
+        InitArgs {
+            set: set.iter().map(|s| s.to_string()).collect(),
+            yes,
+            output: output.map(Path::to_path_buf),
+        }
+    }
+
+    /// Wie im Terminal: die Antworten kommen Zeile für Zeile aus `lines`
+    fn scripted(args: &InitArgs, lines: &[&str]) -> Ask {
+        let mut ask = Ask::new(args).unwrap();
+        ask.interactive = true;
+        let text: String = lines.iter().map(|l| format!("{l}\n")).collect();
+        ask.input = Some(Box::new(std::io::Cursor::new(text.into_bytes())));
+        ask
+    }
+
+    /// Ohne Terminal (Pipe, Ansible); stdin wird nie gelesen
+    fn piped(args: &InitArgs) -> Ask {
+        let mut ask = scripted(args, &[]);
+        ask.interactive = false;
+        ask
+    }
+
+    fn port(v: &str) -> Result<String, String> {
+        v.parse::<u16>()
+            .map(|p| p.to_string())
+            .map_err(|_| "eine Portnummer".to_string())
+    }
+
+    #[test]
+    fn set_accepts_german_and_english_keys() {
+        let mut ask = piped(&args(
+            &["cards=1", "adresse= gpu7.lan ", "write=n"],
+            false,
+            None,
+        ));
+        assert_eq!(
+            ask.text("karten", "Karten", Some("0,1"), port).unwrap(),
+            "1"
+        );
+        // Antworten aus --set werden gekürzt
+        assert_eq!(
+            ask.text("adresse", "Adresse", None, |v| Ok(v.to_string()))
+                .unwrap(),
+            "gpu7.lan"
+        );
+        assert!(!ask.yes_no("schreiben", "Schreiben?", true).unwrap());
+        // Eine Antwort gilt nur für eine Frage
+        let err = ask
+            .yes_no("schreiben", "Schreiben?", true)
+            .unwrap_err()
+            .to_string();
+        assert!(err.contains(t("--set schreiben=", "--set write=")), "{err}");
+        // Ungültiges aus --set nennt den Schlüssel
+        let mut ask = piped(&args(&["port=x"], false, None));
+        let err = ask
+            .text("port", "Port", Some("9100"), port)
+            .unwrap_err()
+            .to_string();
+        assert_eq!(err, "--set port: eine Portnummer");
+        let err = Ask::new(&args(&["nur-name"], false, None)).err().unwrap();
+        assert!(
+            err.to_string()
+                .contains(t("erwartet schlüssel=wert", "expected key=value")),
+            "{err}"
+        );
+    }
+
+    #[test]
+    fn without_terminal_answers_come_from_set_or_yes() {
+        let mut ask = piped(&args(&[], false, None));
+        let err = ask
+            .text("port", "Port", Some("9100"), port)
+            .unwrap_err()
+            .to_string();
+        assert!(
+            err.contains(t(
+                "ohne Terminal: Antwort mit --set port=",
+                "without a terminal: give the answer with --set port="
+            )),
+            "{err}"
+        );
+        let err = ask
+            .text("name", "Name", None, port)
+            .unwrap_err()
+            .to_string();
+        assert!(
+            err.contains(t(
+                "Angabe fehlt: --set name=",
+                "answer missing: --set name="
+            )),
+            "{err}"
+        );
+        // Mit --yes gelten die Vorschläge, auch am Terminal
+        let mut ask = scripted(&args(&[], true, None), &[]);
+        assert_eq!(
+            ask.text("port", "Port", Some("9100"), port).unwrap(),
+            "9100"
+        );
+        assert!(ask.yes_no("schreiben", "Schreiben?", true).unwrap());
+        assert!(!ask.yes_no("ollama", "Ollama?", false).unwrap());
+        assert_eq!(
+            ask.text("port", "Port", Some("x"), port)
+                .unwrap_err()
+                .to_string(),
+            "port: eine Portnummer"
+        );
+    }
+
+    #[test]
+    fn terminal_asks_again_until_the_answer_is_valid() {
+        let mut ask = scripted(
+            &args(&[], false, None),
+            &["x", "  ", "vielleicht", "Ja", "", "no", "Y", "0"],
+        );
+        // Ungültig, dann leer: der Vorschlag
+        assert_eq!(
+            ask.text("port", "Port", Some("9100"), port).unwrap(),
+            "9100"
+        );
+        assert!(ask.yes_no("ollama", "Ollama?", false).unwrap());
+        assert!(!ask.yes_no("ollama", "Ollama?", false).unwrap());
+        assert!(!ask.yes_no("ollama", "Ollama?", true).unwrap());
+        assert!(ask.yes_no("ollama", "Ollama?", false).unwrap());
+        assert!(!ask.yes_no("ollama", "Ollama?", true).unwrap());
+        let err = ask
+            .text("port", "Port", Some("9100"), port)
+            .unwrap_err()
+            .to_string();
+        assert_eq!(err, t("Eingabe beendet", "input ended"));
+    }
+
+    #[test]
+    fn key_names_in_both_languages() {
+        assert_eq!(canonical("cards"), "karten");
+        assert_eq!(canonical("proxy_address"), "proxy_adresse");
+        assert_eq!(canonical("name"), "name");
+        assert_eq!(shown("karten"), t("karten", "cards"));
+        assert_eq!(shown("port"), "port");
+        assert_eq!(q("a\"b"), "'a\"b'");
+        assert!(!hostname().is_empty());
+        assert_eq!(parse_agent_env("# nichts\n"), None);
+    }
+
+    #[test]
+    fn agent_toml_without_listen_gets_one_and_without_cards_stays() {
+        let (new, memory) = update_agent_toml("log_dir = \"/x\"\n", "0.0.0.0:9300", None);
+        assert!(memory);
+        assert_eq!(new, "listen = \"0.0.0.0:9300\"\nlog_dir = \"/x\"\n");
+        // Nur die oberste Zeile listen wird ersetzt
+        let (new, _) = update_agent_toml(
+            "listen = \"127.0.0.1:9100\"\n[[vllm]]\nlisten = \"x\"\n",
+            "0.0.0.0:9100",
+            None,
+        );
+        assert_eq!(new, "listen = \"0.0.0.0:9100\"\n[[vllm]]\nlisten = \"x\"\n");
+    }
+
+    // ---------- Ganze Einrichtung ----------
+
+    /// Ollama-Attrappe: antwortet auf /api/tags
+    async fn fake_ollama() -> String {
+        use axum::{Json, Router, routing::get};
+        let app = Router::new().route(
+            "/api/tags",
+            get(|| async { Json(serde_json::json!({ "models": [] })) }),
+        );
+        let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let url = format!("http://{}", listener.local_addr().unwrap());
+        tokio::spawn(async move { axum::serve(listener, app).await.unwrap() });
+        url
+    }
+
+    /// Hier läuft nichts: Verbindungen werden sofort abgewiesen
+    const NOTHING: &str = "http://127.0.0.1:1";
+
+    fn two_cards() -> Result<memory::Memory> {
+        let card = |index: u32, name: &str| memory::Gpu {
+            index,
+            name: name.into(),
+            total_mb: 24576,
+            used_mb: 100,
+        };
+        Ok(memory::Memory {
+            total_mb: 49152,
+            used_mb: 200,
+            free_mb: None,
+            source: "nvidia-smi",
+            gpus: vec![card(0, "Karte A"), card(1, "Karte B")],
+        })
+    }
+
+    /// Eigenes Verzeichnis mit agent.env (Token geheim-token)
+    fn workdir() -> PathBuf {
+        static NEXT: std::sync::atomic::AtomicU32 = std::sync::atomic::AtomicU32::new(0);
+        let n = NEXT.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
+        let dir = std::env::temp_dir().join(format!("omega-agent-init-{}-{n}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&dir);
+        std::fs::create_dir_all(&dir).unwrap();
+        std::fs::write(
+            dir.join("agent.env"),
+            "OMEGA_AGENT_TOKEN=\"geheim-token\"\n",
+        )
+        .unwrap();
+        dir
+    }
+
+    /// Ohne Root-Rechte und ohne Paket, zwei Karten, Ollama unter `ollama`
+    fn test_env(dir: &Path, ollama: &str) -> Env {
+        Env {
+            root: false,
+            package: false,
+            agent_env: dir.join("agent.env").display().to_string(),
+            agent_toml: dir.join("paket.toml").display().to_string(),
+            ollama_url: ollama.into(),
+            host: "gpu7.lan".into(),
+            memory: Some(two_cards()),
+        }
+    }
+
+    fn read(path: &Path) -> String {
+        std::fs::read_to_string(path).unwrap_or_else(|e| panic!("{}: {e}", path.display()))
+    }
+
+    fn mode(path: &Path) -> u32 {
+        use std::os::unix::fs::PermissionsExt;
+        std::fs::metadata(path).unwrap().permissions().mode() & 0o777
+    }
+
+    /// Lädt wie beim Start des Agenten
+    fn loads(text: &str) -> crate::Config {
+        toml::from_str(text).unwrap_or_else(|e| panic!("{e}\n{text}"))
+    }
+
+    fn is_token(t: &str) -> bool {
+        t.len() == 48 && t.bytes().all(|b| b.is_ascii_hexdigit())
+    }
+
+    #[tokio::test]
+    async fn without_package_writes_own_agent_toml_with_token_and_card() {
+        let ollama = fake_ollama().await;
+        let dir = workdir();
+        let out = dir.join("agent1");
+        let a = args(
+            &["karten=1", "proxy_adresse=10.0.0.5", "name=gpu7"],
+            true,
+            Some(&out),
+        );
+        setup(&a, &mut piped(&a), test_env(&dir, &ollama))
+            .await
+            .unwrap();
+        let text = read(&out.join("agent.toml"));
+        let config = loads(&text);
+        assert_eq!(config.listen, "0.0.0.0:9100");
+        assert_eq!(config.token.as_deref(), Some("geheim-token"));
+        assert_eq!(config.log_dir, Path::new("logs"));
+        assert_eq!(config.memory.gpus.as_deref(), Some(&[1u32][..]));
+        // Das Token steht darin: nur für den eigenen Benutzer; ohne Paket keine agent.env
+        assert_eq!(mode(&out.join("agent.toml")), 0o600);
+        assert!(!out.join("agent.env").exists());
+
+        // Noch einmal: ersetzen nur mit Zustimmung
+        let a = args(&["karten=1"], true, Some(&out));
+        let err = setup(&a, &mut piped(&a), test_env(&dir, &ollama))
+            .await
+            .unwrap_err()
+            .to_string();
+        assert!(
+            err.contains(t("nicht ersetzt; abgebrochen", "not replaced; aborted")),
+            "{err}"
+        );
+        let a = args(&["ersetzen=j", "schreiben=j"], true, Some(&out));
+        setup(&a, &mut piped(&a), test_env(&dir, &ollama))
+            .await
+            .unwrap();
+        // Vorschlag: alle Karten, also kein [memory]
+        let config = loads(&read(&out.join("agent.toml")));
+        assert!(config.memory.gpus.is_none());
+
+        // schreiben=n: nichts geschrieben
+        let fresh = dir.join("nichts");
+        let a = args(&["schreiben=n"], true, Some(&fresh));
+        setup(&a, &mut piped(&a), test_env(&dir, &ollama))
+            .await
+            .unwrap();
+        assert!(!fresh.exists());
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[tokio::test]
+    async fn token_unreadable_or_missing() {
+        let dir = workdir();
+        // Ein Verzeichnis statt agent.env: nicht lesbar, auch für root
+        let mut env = test_env(&dir, NOTHING);
+        env.agent_env = dir.display().to_string();
+        let out = dir.join("platzhalter");
+        let a = args(&["karten=0,1", "port=9300"], true, Some(&out));
+        setup(&a, &mut piped(&a), env).await.unwrap();
+        let config = loads(&read(&out.join("agent.toml")));
+        assert_eq!(config.token.as_deref(), Some(TOKEN_PLACEHOLDER));
+        assert_eq!(config.listen, "0.0.0.0:9300");
+
+        // Ohne agent.env (oder ohne Token darin): ein neues Token
+        for content in [None, Some("# leer\n")] {
+            match content {
+                Some(c) => std::fs::write(dir.join("agent.env"), c).unwrap(),
+                None => {
+                    let _ = std::fs::remove_file(dir.join("agent.env"));
+                }
+            }
+            let out = dir.join(format!("neu-{}", content.is_some()));
+            let a = args(&["karten=0"], true, Some(&out));
+            setup(&a, &mut piped(&a), test_env(&dir, NOTHING))
+                .await
+                .unwrap();
+            let config = loads(&read(&out.join("agent.toml")));
+            assert!(is_token(config.token.as_deref().unwrap()));
+            assert!(!out.join("agent.env").exists());
+        }
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[tokio::test]
+    async fn invalid_answers_without_terminal_abort() {
+        let dir = workdir();
+        let out = dir.join("f");
+        let fail = |set: &'static [&'static str], yes: bool| {
+            let a = args(set, yes, Some(&out));
+            let env = test_env(&dir, NOTHING);
+            async move {
+                setup(&a, &mut piped(&a), env)
+                    .await
+                    .unwrap_err()
+                    .to_string()
+            }
+        };
+        let err = fail(&["karten=0", "port=x"], true).await;
+        assert_eq!(
+            err,
+            format!("--set port: {}", t("eine Portnummer", "a port number"))
+        );
+        let err = fail(&["karten=7"], true).await;
+        assert!(
+            err.starts_with(&format!("--set {}:", t("karten", "cards"))),
+            "{err}"
+        );
+        let err = fail(&["address=gpu 9", "cards=0"], true).await;
+        assert!(
+            err.starts_with(&format!("--set {}:", t("adresse", "address"))),
+            "{err}"
+        );
+        let err = fail(&["name=mein rechner", "cards=0"], true).await;
+        assert!(err.starts_with("--set name:"), "{err}");
+        let err = fail(&[], false).await;
+        assert!(err.contains("--set "), "{err}");
+        assert!(!out.exists());
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[tokio::test]
+    async fn without_root_and_without_output_it_asks_before_continuing() {
+        let dir = workdir();
+        let a = args(&["fortfahren=n"], false, None);
+        let mut ask = piped(&a);
+        setup(&a, &mut ask, test_env(&dir, NOTHING)).await.unwrap();
+        assert!(ask.preset.is_empty());
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[tokio::test]
+    async fn package_agent_toml_is_adapted_and_new_token_goes_to_agent_env() {
+        let dir = workdir();
+        std::fs::remove_file(dir.join("agent.env")).unwrap();
+        std::fs::write(
+            dir.join("paket.toml"),
+            "# vom Paket\nlog_dir = \"/var/log/omega-agent\"\n\n[memory]\ngpus = [0]\n",
+        )
+        .unwrap();
+        let mut env = test_env(&dir, NOTHING);
+        env.package = true;
+        let out = dir.join("paket");
+        let a = args(&["karten=1", "port=9400"], true, Some(&out));
+        setup(&a, &mut piped(&a), env).await.unwrap();
+        let text = read(&out.join("agent.toml"));
+        // listen ergänzt, [memory] des Pakets bleibt, das Token steht nicht darin
+        assert!(
+            text.starts_with("listen = \"0.0.0.0:9400\"\n# vom Paket\n"),
+            "{text}"
+        );
+        assert!(!text.contains("token"), "{text}");
+        assert!(
+            text.contains("gpus = [0]") && !text.contains("gpus = [1]"),
+            "{text}"
+        );
+        assert_eq!(mode(&out.join("agent.toml")), 0o644);
+        let env_file = read(&out.join("agent.env"));
+        let token = env_file
+            .strip_prefix("OMEGA_AGENT_TOKEN=")
+            .and_then(|t| t.strip_suffix('\n'))
+            .unwrap();
+        assert!(is_token(token), "{env_file}");
+        assert_eq!(mode(&out.join("agent.env")), 0o600);
+
+        // Vorhandenes Token: keine agent.env; listen ersetzt, Karte gesetzt
+        std::fs::write(
+            dir.join("agent.env"),
+            "OMEGA_AGENT_TOKEN=\"geheim-token\"\n",
+        )
+        .unwrap();
+        std::fs::write(
+            dir.join("paket.toml"),
+            "listen = \"127.0.0.1:9100\"\nlog_dir = \"/var/log/omega-agent\"\n",
+        )
+        .unwrap();
+        let mut env = test_env(&dir, NOTHING);
+        env.package = true;
+        let out = dir.join("paket2");
+        let a = args(&["karten=0"], true, Some(&out));
+        setup(&a, &mut piped(&a), env).await.unwrap();
+        let text = read(&out.join("agent.toml"));
+        assert_eq!(text.matches("listen").count(), 1, "{text}");
+        let config = loads(&format!("token = \"x\"\n{text}"));
+        assert_eq!(config.listen, "0.0.0.0:9100");
+        assert_eq!(config.memory.gpus.as_deref(), Some(&[0u32][..]));
+        assert!(!out.join("agent.env").exists());
+
+        // Ohne agent.toml des Pakets: eine mit Vorgaben
+        std::fs::remove_file(dir.join("paket.toml")).unwrap();
+        let mut env = test_env(&dir, NOTHING);
+        env.package = true;
+        let out = dir.join("paket3");
+        let a = args(&["karten=0,1"], true, Some(&out));
+        setup(&a, &mut piped(&a), env).await.unwrap();
+        assert_eq!(
+            read(&out.join("agent.toml")),
+            "listen = \"0.0.0.0:9100\"\nlog_dir = \"/var/log/omega-agent\"\n"
+        );
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[tokio::test]
+    async fn without_readable_memory_or_with_one_card_there_is_nothing_to_choose() {
+        let dir = workdir();
+        let one_card = two_cards().map(|mut m| {
+            m.gpus.truncate(1);
+            m
+        });
+        for (i, memory) in [Err(anyhow::anyhow!("kein Speicher")), one_card]
+            .into_iter()
+            .enumerate()
+        {
+            let mut env = test_env(&dir, NOTHING);
+            env.memory = Some(memory);
+            let out = dir.join(format!("ohne-wahl-{i}"));
+            // Genau sechs Antworten: Name, Adresse, Port, Proxy, Ollama, schreiben; eine Frage
+            // nach den Karten ließe die letzte fehlen
+            let a = args(&[], false, Some(&out));
+            let mut ask = scripted(&a, &["", "", "", "", "", ""]);
+            setup(&a, &mut ask, env).await.unwrap();
+            assert!(ask.text("x", "x", None, port).is_err());
+            let config = loads(&read(&out.join("agent.toml")));
+            assert!(config.memory.gpus.is_none());
+        }
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[tokio::test]
+    async fn terminal_run_with_wrong_answers() {
+        let dir = workdir();
+        let out = dir.join("pty");
+        let a = args(&[], false, Some(&out));
+        let mut ask = scripted(
+            &a,
+            &[
+                "7",
+                "1", // Karten
+                "ungültig name",
+                "gpu9", // Name
+                "http://x",
+                "gpu9.lan", // Adresse
+                "",         // Port
+                "",         // Adresse des Proxys
+                "x",
+                "j", // Ollama trotzdem eintragen
+                "",  // schreiben
+            ],
+        );
+        setup(&a, &mut ask, test_env(&dir, NOTHING)).await.unwrap();
+        let config = loads(&read(&out.join("agent.toml")));
+        assert_eq!(config.memory.gpus.as_deref(), Some(&[1u32][..]));
+        assert_eq!(config.listen, "0.0.0.0:9100");
+        // Alle Antworten verbraucht
+        assert!(ask.text("x", "x", None, port).is_err());
+
+        // Eingabe endet mittendrin: Abbruch, nichts geschrieben
+        let out = dir.join("eof");
+        let a = args(&[], false, Some(&out));
+        let mut ask = scripted(&a, &["1"]);
+        let err = setup(&a, &mut ask, test_env(&dir, NOTHING))
+            .await
+            .unwrap_err();
+        assert_eq!(err.to_string(), t("Eingabe beendet", "input ended"));
+        assert!(!out.exists());
+        let _ = std::fs::remove_dir_all(&dir);
     }
 }

@@ -62,3 +62,5 @@ assets = [
 
 [dev-dependencies]
 tokio = { workspace = true, features = ["test-util"] }
+# Software-Passkey in den Tests (ES256); über webauthn-rs ohnehin im Baum
+p256 = { version = "0.14", default-features = false, features = ["ecdsa"] }

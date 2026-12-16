@@ -124,4 +124,29 @@ mod tests {
             "{help}"
         );
     }
+
+    #[test]
+    fn german_help_covers_arguments_and_long_description() {
+        let cmd = Command::new("omega-agent")
+            .long_about("Without a command the agent starts.")
+            .arg(clap::Arg::new("datei").help("Print version"));
+        let mut de = localize(cmd, true);
+        let help = de.render_long_help().to_string();
+        // Positionelle Argumente unter eigener Überschrift, die lange Beschreibung übersetzt
+        assert!(help.contains("Argumente:"), "{help}");
+        assert!(help.contains("Ohne Befehl startet der Agent"), "{help}");
+        assert!(help.contains("Version anzeigen"), "{help}");
+        assert!(!help.contains("Without a command"), "{help}");
+    }
+
+    #[test]
+    fn english_help_stays_as_it_is() {
+        let help = localize(<crate::Args as clap::CommandFactory>::command(), false)
+            .render_help()
+            .to_string();
+        assert!(
+            help.contains("Usage:") && !help.contains("Aufruf:"),
+            "{help}"
+        );
+    }
 }

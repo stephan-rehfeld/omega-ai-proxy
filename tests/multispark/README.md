@@ -33,7 +33,16 @@ tests/multispark/stop.sh
 (cd tests/multispark && python3 uncensored_test.py)
 (cd tests/multispark && python3 openai_api_test.py)
 (cd tests/multispark && python3 metrics_test.py)
+(cd tests/multispark && python3 gdpr_test.py)
+(cd tests/multispark && python3 pool_test.py)
+(cd tests/multispark && python3 directory_test.py)
+(cd tests/multispark && python3 init_test.py)   # braucht start.sh nicht
+(cd tests/multispark && python3 auth_test.py)
+(cd tests/multispark && python3 routing_test.py)
+(cd tests/multispark && python3 english_test.py)
 ```
+
+Alle Tests auf einmal mit Messung der Testabdeckung: `tools/coverage.sh` (siehe dort).
 
 Szenarien: parallele Ladevorgänge auf verschiedenen Sparks, Wahl des Sparks (geladen, dann
 meisten freien Platz, dann Verdrängung), Verdrängung auf einem Spark, Last mit 48 zufälligen
@@ -58,7 +67,7 @@ Gruppe, Mitgliedschaft vor der Registrierung, Sichtbarkeit und Widerruf von Keys
 Deaktivieren, exklusive Nutzung für eine Gruppe und das Audit-Log mit Handelnden.
 
 `recording_test.py` prüft die Token-Zählung der eigenen Endpunkte von llama-server, Abbrüche
-(Anfrage zählt, Token nicht) und die Aufzeichnung für Debugging: nur für eigene Keys,
+(Anfrage zählt, als Ausgabe die schon gestreamten Stücke) und die Aufzeichnung für Debugging: nur für eigene Keys,
 Verschlüsselung in der Datenbank, zusammengesetzte Streams, Größengrenze, Benachrichtigung ohne
 Inhalte, Download nur durch den Inhaber, Löschen nach Download, Stoppen, Höchstdauer und Ablauf
 der Bereitstellung.
@@ -75,3 +84,34 @@ Modelle je Rolle, uncensored Keys mit Bestätigung durch die Authenticator-App, 
 Audit-Log, die Trennung normaler und uncensored Keys bei Anfragen, `/api/show` und Modelllisten,
 Super-Keys, den Entzug der Erlaubnis und den öffentlichen Zeitplan ohne uncensored Modelle. Mit
 `OMEGA_URL`, `OMEGA_CONFIG` und `OMEGA_BIN` läuft er auch gegen einen anderen Proxy.
+
+`directory_test.py` prüft Verzeichnis und Mailversand gegen die Attrappen `tools/fake_ldap.py` und
+`tools/fake_smtp.py` (braucht `openssl` für ein Testzertifikat) mit einem eigenen Proxy auf :8010:
+`ldap find/search/login/reconcile` über StartTLS, LDAPS und unverschlüsselt, Fehler des Servers,
+Anmeldung und Registrierung über das Verzeichnis, Suche nach Personen, Anmeldelink per Mail,
+Wiederholung bei Fehlern des SMTP-Servers und den Abgleich (automatisch nach 60 s und von Hand,
+mit Wiederaktivierung und Schutz vor unplausiblen Antworten).
+
+`init_test.py` prüft die Einrichtung mit `omega-proxy init` und `omega-agent init`: ohne Terminal
+mit `--set`/`--yes` für jeden Einsatz, interaktiv über ein Pseudo-Terminal (Fehleingaben,
+verdeckte Passwörter, Testmail, Verbindungstest zum Verzeichnis), Ersetzen vorhandener Dateien,
+Englisch und mehrere Grafikkarten (falsches `nvidia-smi`). Engines und Agenten sind Attrappen auf
+eigenen Ports, die die Einrichtung über `OMEGA_TEST_*` statt der üblichen Adressen abfragt.
+
+`auth_test.py` prüft die Anmeldung mit einem eigenen Proxy auf :8020: Registrierung mit Bestätigung
+per Mail, Pflicht zum Einrichten, Authenticator-App, Wiederherstellungscodes und Passkeys (mit dem
+Software-Authenticator `passkey.py`, der wie ein Browser antwortet), Zurücksetzen durch
+Administratoren, eigene Einstellungen, Sperren nach Fehlversuchen und die Varianten von
+`[auth]` (mit und ohne Passwort, ohne Registrierung, nicht angebotene Verfahren).
+`uncensored_test.py` bestätigt einen uncensored Key außerdem mit Passkey.
+
+`routing_test.py` prüft die Schutzregeln beim Weiterleiten: gesperrte Verwaltungs- und
+Ladeendpunkte (auch kodiert), Pfade mit `..`, `//` oder `\`, Methoden, Feldnamen in anderer
+Schreibung, fehlendes Modell, Ladeoptionen und Slots, Modelle einzeln über `/v1/models/…`,
+vLLM ohne Modell und Modelllisten, wenn ein Rechner nicht antwortet.
+
+`english_test.py` lässt die wichtigsten Abläufe einmal auf Englisch laufen (die übrigen Tests
+prüfen deutsche Meldungen): eigener Proxy mit `language = "en"` auf :8030 und eigener Agent auf
+:9230, die Befehle der Kommandozeile samt Fehlermeldungen, Laden und Verdrängen, Pool, Start und
+Ende. Geprüft wird, dass in Ausgaben und Logs keine deutschen Wörter stehen. Der Proxy aus
+`start.sh` wird dafür beendet.

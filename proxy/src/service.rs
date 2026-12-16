@@ -2,7 +2,7 @@
 //! den Regeln aus [`crate::accounts`], ob der Handelnde sie ausführen darf, und liefert Daten statt
 //! Text. Fehler mit einer [`Fault`] sagen, ob etwas verboten, nicht vorhanden oder ungültig war.
 
-use std::fmt;
+use std::{collections::BTreeMap, fmt};
 
 use anyhow::{Context, Result};
 use chrono::{DateTime, Local};
@@ -15,7 +15,9 @@ use crate::{
     db::{ApiKey, Db, PoolOut, Scope},
     engines::{self, Engine},
     gdpr,
+    i18n::Lang,
     mail::Template,
+    modalities::{self, ModelInfo},
     quota::{self, Limits, Period, Quota},
     recording::{Recording, Vault},
     schedule::{self, Entry, Kind, TimeSpec, Weekly},
@@ -142,6 +144,44 @@ pub fn parse_model(s: &str) -> Result<(Engine, String, String)> {
         engine_name.to_string(),
         engines::normalize_model(engine, model),
     ))
+}
+
+/// Prüft Modalitäten gegen die erlaubten und bringt sie in deren Reihenfolge; leer ist nicht
+/// erlaubt
+fn checked_modalities(list: &[String], allowed: &[&str]) -> Result<Vec<String>> {
+    if let Some(bad) = list.iter().find(|m| !allowed.contains(&m.as_str())) {
+        return Err(invalid(crate::tr!("err.modality_unknown", modality = bad)));
+    }
+    let list = modalities::ordered(list, allowed);
+    if list.is_empty() {
+        return Err(invalid(crate::tr!("err.modality_empty")));
+    }
+    Ok(list)
+}
+
+/// Ein Modell im Modellkatalog
+#[derive(Serialize)]
+pub struct CatalogModel {
+    pub id: String,
+    pub engine: &'static str,
+    pub model: String,
+    pub nodes: Vec<String>,
+    pub uncensored: bool,
+    /// Einsatzzweck in der Sprache der Anfrage, sonst in einer anderen (siehe [`ModelInfo::purpose`])
+    pub purpose: String,
+    #[serde(flatten)]
+    pub info: ModelInfo,
+}
+
+/// Ein- und Ausgabe (beide oder keins; keins: die Erkennung gilt) und Einsatzzweck je Sprache
+/// (Code wie "de"; leere fallen weg) eines Modells
+#[derive(Deserialize)]
+pub struct ModelInfoInput {
+    pub model: String,
+    pub input: Option<Vec<String>>,
+    pub output: Option<Vec<String>>,
+    #[serde(default)]
+    pub purposes: BTreeMap<String, String>,
 }
 
 /// Prüft Modellangaben gegen die Engines und liefert sie als "engine/modell".
@@ -1339,6 +1379,94 @@ impl<'a> Service<'a> {
             .map_err(|e| invalid(format!("{e:#}")))
     }
 
+    // Modellkatalog (Administratoren)
+
+    /// Alle angebotenen Modelle mit Ein- und Ausgabe, Einsatzzweck und Erkennung
+    pub fn model_catalog(&self, sched: &Scheduler) -> Result<Vec<CatalogModel>> {
+        self.actor
+            .require(Role::Admin)
+            .context(crate::tr!("err.catalog_admin"))?;
+        let mut infos = self.db.model_infos()?;
+        let marked = self.db.uncensored_models()?;
+        Ok(sched
+            .catalog_entries()
+            .into_iter()
+            .map(|(engine, model, nodes)| {
+                let id = format!(
+                    "{}/{}",
+                    engine.as_str(),
+                    engines::normalize_model(engine, &model)
+                );
+                let info = infos.remove(&id).unwrap_or_default();
+                CatalogModel {
+                    engine: engine.as_str(),
+                    uncensored: marked.contains(&id),
+                    purpose: info.purpose(Lang::current()).to_string(),
+                    info,
+                    id,
+                    model,
+                    nodes: nodes.into_iter().map(|(n, _)| n).collect(),
+                }
+            })
+            .collect())
+    }
+
+    /// Legt Ein- und Ausgabe eines Modells fest (None: die Erkennung gilt) und seinen
+    /// Einsatzzweck
+    pub fn set_model_info(&self, sched: &Scheduler, input: &ModelInfoInput) -> Result<()> {
+        self.actor
+            .require(Role::Admin)
+            .context(crate::tr!("err.catalog_admin"))?;
+        let (engine, engine_name, model) = parse_model(&input.model)?;
+        if sched.nodes_offering(engine, &model).is_empty() {
+            return Err(not_found(crate::tr!(
+                "err.model_nowhere",
+                engine_name = engine_name,
+                model = model
+            )));
+        }
+        // Ein- und Ausgabe gibt es nur zusammen von Hand
+        let (inputs, outputs) = match (&input.input, &input.output) {
+            (Some(i), Some(o)) => (
+                Some(checked_modalities(i, &modalities::INPUTS)?),
+                Some(checked_modalities(o, &modalities::OUTPUTS)?),
+            ),
+            (None, None) => (None, None),
+            _ => return Err(invalid(crate::tr!("err.modality_empty"))),
+        };
+        // Je Sprache ein Text; nur Sprachen, die der Proxy kennt
+        let mut purposes = BTreeMap::new();
+        for (code, text) in &input.purposes {
+            if !Lang::all().any(|l| l.code() == code) {
+                return Err(invalid(crate::tr!("err.purpose_language", language = code)));
+            }
+            let text = text.trim();
+            if text.chars().count() > modalities::MAX_PURPOSE {
+                return Err(invalid(crate::tr!(
+                    "err.model_purpose_long",
+                    max = modalities::MAX_PURPOSE
+                )));
+            }
+            purposes.insert(code.clone(), text.to_string());
+        }
+        self.db.set_model_info(
+            self.who(),
+            &format!("{engine_name}/{model}"),
+            inputs,
+            outputs,
+            &purposes,
+        )?;
+        Ok(())
+    }
+
+    /// Fragt die Engines erneut nach allen Modellen; liefert, wie viele erkannt wurden
+    pub async fn detect_modalities(&self, sched: &Scheduler) -> Result<usize> {
+        self.actor
+            .require(Role::Admin)
+            .context(crate::tr!("err.catalog_admin"))?;
+        modalities::detect(sched, self.db, true).await
+    }
+
     // Zeitplan (Administratoren)
 
     fn schedule_info(
@@ -1907,11 +2035,18 @@ impl<'a> Service<'a> {
 
     // Betrieb (Administratoren)
 
-    pub fn audit(&self, limit: u32) -> Result<Vec<AuditEntry>> {
+    /// Eine Seite des Audit-Logs, neueste zuerst; Suche wie `Db::audit_page`
+    pub fn audit(
+        &self,
+        search: &str,
+        codes: &[String],
+        limit: u32,
+        offset: u32,
+    ) -> Result<Vec<AuditEntry>> {
         self.actor.require(Role::Admin)?;
         Ok(self
             .db
-            .audit_log(limit)?
+            .audit_page(search, codes, limit, offset)?
             .into_iter()
             .map(|(ts, actor, action, detail)| AuditEntry {
                 ts,
@@ -2051,6 +2186,19 @@ fn check_schedule(sched: &Scheduler, all: &[Entry], now: DateTime<Local>) -> Res
 #[cfg(test)]
 mod tests {
     use super::*;
+    use serde_json::json;
+
+    /// Fehlermeldung eines Aufrufs, der scheitern muss
+    fn error<T>(r: Result<T>) -> String {
+        match r {
+            Ok(_) => panic!("erwartet einen Fehler"),
+            Err(e) => format!("{e:#}"),
+        }
+    }
+
+    fn input<T: serde::de::DeserializeOwned>(v: serde_json::Value) -> T {
+        serde_json::from_value(v).unwrap()
+    }
 
     fn actor(db: &Db, name: &str, role: Role) -> Actor {
         db.create_user("system", name, None, role).unwrap();
@@ -2574,5 +2722,209 @@ mod tests {
         assert_eq!(format!("{err:#}"), "no group fehlt");
         let err = svc.show_group("fehlt").err().unwrap();
         assert_eq!(format!("{err:#}"), "keine Gruppe fehlt");
+    }
+
+    #[test]
+    fn time_input_rejects_impossible_periods() {
+        let now = Local::now();
+        let spec = |v: serde_json::Value| input::<TimeInput>(v).spec(now);
+        assert!(error(spec(json!({ "until": "+2000d" }))).contains(&crate::tr!("err.five_years")));
+        assert!(
+            error(spec(json!({ "from": "+2h", "until": "+1h" })))
+                .contains(&crate::tr!("err.end_after_start"))
+        );
+        assert!(error(spec(json!({ "until": "2001-01-01" }))).contains(&crate::tr!("err.in_past")));
+        assert!(!error(spec(json!({ "weekly": "xyz" }))).is_empty());
+        assert!(!error(spec(json!({ "weekly": "mo", "time": "25:00-26:00" }))).is_empty());
+        assert!(
+            error(spec(json!({ "time": "10:00-12:00" })))
+                .contains(&crate::tr!("err.time_needs_days"))
+        );
+        assert!(error(spec(json!({ "every": 2 }))).contains(&crate::tr!("err.rhythm_weekly")));
+        assert!(
+            error(spec(json!({ "weekly": "mo", "every": 0 })))
+                .contains(&crate::tr!("err.rhythm_range"))
+        );
+        assert!(
+            error(spec(json!({ "weekly": "mo", "every": 53 })))
+                .contains(&crate::tr!("err.rhythm_range"))
+        );
+        assert!(
+            error(spec(json!({ "weekly": "mo", "every": 2 })))
+                .contains(&crate::tr!("err.rhythm_start"))
+        );
+        let ok =
+            spec(json!({ "weekly": "mo,mi", "time": "08:00-10:00", "every": 2, "from": "+1d" }))
+                .unwrap();
+        assert_eq!(ok.weekly.unwrap().every, 2);
+    }
+
+    #[test]
+    fn user_and_password_rules() {
+        let db = Db::open(":memory:").unwrap();
+        let admin = actor(&db, "chefin", Role::Admin);
+        let svc = Service::new(&db, &admin);
+        let reserved = error(svc.add_user(&input(json!({ "username": "System" }))));
+        assert!(reserved.contains("system"), "{reserved}");
+        assert!(
+            error(svc.update_user(
+                "chefin",
+                &UserPatch {
+                    active: Some(false),
+                    ..Default::default()
+                }
+            ))
+            .contains(&crate::tr!("err.disable_self"))
+        );
+        let anna = actor(&db, "anna", Role::User);
+        let as_anna = Service::new(&db, &anna);
+        assert!(
+            error(as_anna.set_password("chefin", "lang-genug-1", None, 4))
+                .contains(&crate::tr!("err.own_password"))
+        );
+        assert!(
+            error(as_anna.set_password("anna", "kurz", None, 10))
+                .contains(&crate::tr!("err.password_min_len", min_length = 10))
+        );
+        assert!(
+            error(as_anna.set_password("anna", &"x".repeat(MAX_PASSWORD_BYTES + 1), None, 4))
+                .contains(&crate::tr!("err.password_long"))
+        );
+        // Das erste eigene Passwort braucht kein bisheriges, jedes weitere schon
+        as_anna.set_password("anna", "erstes-pw", None, 4).unwrap();
+        assert!(
+            error(as_anna.set_password("anna", "zweites-pw", Some("falsch"), 4))
+                .contains(&crate::tr!("err.password_current_wrong"))
+        );
+        as_anna
+            .set_password("anna", "zweites-pw", Some("erstes-pw"), 4)
+            .unwrap();
+        // Konten aus dem Verzeichnis haben das Passwort dort
+        db.create_user("system", "lena", None, Role::User).unwrap();
+        db.set_source("lena", "ldap").unwrap();
+        let lena = Actor::User(db.user_by_name("lena").unwrap().unwrap());
+        assert!(
+            error(Service::new(&db, &lena).set_password("lena", "lena-pw-1", None, 4))
+                .contains(&crate::tr!("err.password_directory"))
+        );
+    }
+
+    #[test]
+    fn key_rules() {
+        let db = Db::open(":memory:").unwrap();
+        let admin = actor(&db, "chefin", Role::Admin);
+        let svc = Service::new(&db, &admin);
+        assert!(
+            error(svc.create_key(&input(json!({ "name": "  " })), None))
+                .contains(&crate::tr!("err.key_name"))
+        );
+        assert!(
+            error(svc.create_key(
+                &input(
+                    json!({ "name": "x", "is_super": true, "uncensored": true, "purpose": "Test" })
+                ),
+                None
+            ))
+            .contains(&crate::tr!("err.super_anything"))
+        );
+        assert!(
+            error(svc.create_key(
+                &input(json!({ "name": " ", "uncensored": true, "purpose": "Penetrationstest im Labor" })),
+                None
+            ))
+            .contains(&crate::tr!("err.key_name"))
+        );
+        let key = svc
+            .create_key(&input(json!({ "name": "k" })), None)
+            .unwrap();
+        svc.revoke_key(key.id).unwrap();
+        assert!(
+            error(svc.revoke_key(key.id)).contains(&crate::tr!("err.already_revoked", id = key.id))
+        );
+    }
+
+    #[test]
+    fn quota_rules() {
+        let db = std::sync::Arc::new(Db::open(":memory:").unwrap());
+        let sched = Scheduler::new(
+            Vec::new(),
+            crate::config::SchedulerConfig::default(),
+            db.clone(),
+        )
+        .unwrap();
+        let lecturer = actor(&db, "dozent", Role::Lecturer);
+        let svc = Service::new(&db, &lecturer);
+        svc.create_group("kurs").unwrap();
+        db.create_user("system", "anna", None, Role::User).unwrap();
+        let create = |v: serde_json::Value| svc.create_quota(&sched, &input(v));
+        assert!(
+            error(create(
+                json!({ "name": "q", "group": "kurs", "user": "anna" })
+            ))
+            .contains(&crate::tr!("err.group_or_person"))
+        );
+        assert!(
+            error(create(
+                json!({ "name": "q", "user": "anna", "shared": true })
+            ))
+            .contains(&crate::tr!("err.shared_group"))
+        );
+        assert!(
+            error(create(json!({ "name": "q", "user": "anna", "models": [] })))
+                .contains(&crate::tr!("err.pick_model"))
+        );
+        let q = create(json!({ "name": "q", "user": "anna", "requests": { "day": 5 } })).unwrap();
+        // Eine andere Person sieht das Kontingent nicht
+        let ben = actor(&db, "ben", Role::User);
+        let hidden = error(Service::new(&db, &ben).show_quota(q.quota.id));
+        assert!(hidden.contains("ben") && hidden.contains("q"), "{hidden}");
+    }
+
+    #[test]
+    fn schedule_rules() {
+        let db = std::sync::Arc::new(Db::open(":memory:").unwrap());
+        let sched = Scheduler::new(
+            Vec::new(),
+            crate::config::SchedulerConfig::default(),
+            db.clone(),
+        )
+        .unwrap();
+        let chefin = actor(&db, "chefin", Role::Admin);
+        let svc = Service::new(&db, &chefin);
+        db.create_user("system", "anna", None, Role::User).unwrap();
+        let add = |v: serde_json::Value| svc.add_schedule(&sched, &input(v));
+        assert!(
+            error(add(json!({ "kind": "exclusive", "until": "+1h" })))
+                .contains(&crate::tr!("err.exclusive_whom"))
+        );
+        assert!(
+            error(add(
+                json!({ "kind": "exclusive", "keys": [999], "until": "+1h" })
+            ))
+            .contains(&crate::tr!("err.no_active_key", id = 999))
+        );
+        assert!(
+            error(add(
+                json!({ "kind": "pin", "model": "ollama/x", "node": "gibts", "until": "+1h" })
+            ))
+            .contains(&crate::tr!("err.unknown_node", name = "gibts"))
+        );
+        let entry =
+            add(json!({ "kind": "exclusive", "users": ["anna"], "from": "+1h", "until": "+2h" }))
+                .unwrap();
+        // Einträge ändert nur, wer sie angelegt hat
+        let other = actor(&db, "zweite", Role::Admin);
+        let change =
+            json!({ "kind": "exclusive", "users": ["anna"], "from": "+1h", "until": "+3h" });
+        assert!(
+            error(Service::new(&db, &other).update_schedule(
+                &sched,
+                entry.entry.id,
+                &input(change.clone())
+            ))
+            .contains(&crate::tr!("err.own_entries"))
+        );
+        svc.update_schedule(&sched, entry.entry.id, &input(change))
+            .unwrap();
     }
 }

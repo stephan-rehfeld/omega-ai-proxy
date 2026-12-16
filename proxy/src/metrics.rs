@@ -561,4 +561,61 @@ mod tests {
         assert!(!same("abc", "abd"));
         assert!(!same("abc", "ab"));
     }
+
+    fn state(token: Option<&str>) -> AppState {
+        use std::sync::Arc;
+        let config = crate::config::Config::parse(
+            "listen = \"127.0.0.1:8000\"\n[[nodes]]\nname = \"n\"\nmemory_total_mb = 1000\n",
+        )
+        .unwrap();
+        let db = Arc::new(crate::db::Db::open(":memory:").unwrap());
+        let key = std::env::temp_dir().join(format!("omega-master-{}", rand::random::<u64>()));
+        let vault = crate::recording::Vault::load_or_create(key.to_str().unwrap()).unwrap();
+        let _ = std::fs::remove_file(&key);
+        AppState {
+            sched: crate::scheduler::Scheduler::new(config.nodes, config.scheduler, db.clone())
+                .unwrap(),
+            db,
+            auth: Arc::new(crate::auth::Auth::new(&config.ui, false).unwrap()),
+            ui: Arc::new(config.ui),
+            login: Arc::new(config.auth),
+            metrics_token: token.map(Arc::from),
+            directory: None,
+            recorder: Arc::new(crate::recording::Recorder {
+                cfg: config.recording,
+                vault,
+            }),
+            http: reqwest::Client::new(),
+        }
+    }
+
+    #[tokio::test]
+    async fn endpoint_needs_metrics_config_and_the_token() {
+        let bearer = |t: &str| {
+            let mut h = HeaderMap::new();
+            h.insert(
+                header::AUTHORIZATION,
+                format!("Bearer {t}").parse().unwrap(),
+            );
+            h
+        };
+        // Ohne [metrics] gibt es den Endpunkt nicht
+        let off = endpoint(State(state(None)), bearer("x")).await;
+        assert_eq!(off.status(), StatusCode::NOT_FOUND);
+        let token = "0123456789abcdef0123";
+        let st = state(Some(token));
+        let none = endpoint(State(st.clone()), HeaderMap::new()).await;
+        assert_eq!(none.status(), StatusCode::UNAUTHORIZED);
+        assert_eq!(none.headers()[header::WWW_AUTHENTICATE], "Bearer");
+        let wrong = endpoint(State(st.clone()), bearer("0123456789abcdef0124")).await;
+        assert_eq!(wrong.status(), StatusCode::UNAUTHORIZED);
+        let ok = endpoint(State(st), bearer(token)).await;
+        assert_eq!(ok.status(), StatusCode::OK);
+        let body = axum::body::to_bytes(ok.into_body(), usize::MAX)
+            .await
+            .unwrap();
+        let text = String::from_utf8(body.to_vec()).unwrap();
+        assert!(text.contains("omega_users 0"), "{text}");
+        assert!(text.contains("omega_api_keys 0"), "{text}");
+    }
 }

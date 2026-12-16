@@ -5,7 +5,8 @@ set -e
 # Die Kommandozeile spricht die Sprache des Systems; die Tests erwarten Deutsch
 export LC_ALL=de_DE.UTF-8
 cd "$(dirname "$0")"
-P="../../target/debug/omega-proxy -c proxy.toml"
+B=${OMEGA_BIN_DIR:-../../target/debug}
+P="$B/omega-proxy -c proxy.toml"
 $P user add dozent --role lecturer --email dozent@example.org
 $P user add student --role user --email student@example.org
 for u in admin dozent student; do $P user password $u 1234; done
@@ -42,7 +43,7 @@ PID=$(awk '$1 == "proxy" {print $2}' run/pids)
 kill -TERM $PID
 while kill -0 $PID 2>/dev/null; do sleep 0.2; done
 : > run/proxy.log
-../../target/debug/omega-proxy -c run/demo.toml serve > run/proxy.log 2>&1 &
+$B/omega-proxy -c run/demo.toml serve > run/proxy.log 2>&1 &
 sed -i '' "s/^proxy $PID\$/proxy $!/" run/pids
 # Das Log steht in der Sprache der Installation, Deutsch oder Englisch
 MONTH="des Monats .* zusammengefasst|usage of the month .* summarised"

@@ -82,4 +82,21 @@ mod tests {
             "en"
         );
     }
+
+    #[test]
+    fn language_cannot_change_once_chosen() {
+        // Die Sprache gilt für den ganzen Prozess; nach der ersten Verwendung ändert set nichts
+        // mehr. Der Test stellt sie deshalb nicht um, sondern versucht es nur.
+        let before = english();
+        set(if before { " DE " } else { "en" });
+        assert_eq!(english(), before);
+        assert_eq!(
+            crate::l!("{} gestoppt", "{} stopped", "qwen"),
+            if before {
+                "qwen stopped"
+            } else {
+                "qwen gestoppt"
+            }
+        );
+    }
 }

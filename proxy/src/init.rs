@@ -103,6 +103,80 @@ const AGENT_TOML: &str = "/etc/omega/agent.toml";
 /// Platzhalter, wenn das Token des Agenten ohne Root-Rechte nicht lesbar ist (wie im Paket)
 const TOKEN_PLACEHOLDER: &str = "TOKEN-FROM-AGENT-ENV";
 
+/// Wo die Einrichtung nach Engines, Agent und dessen Dateien sucht. Die Umgebungsvariablen
+/// gibt es für die Systemtests (tests/multispark/init_test.py), die eigene Attrappen auf anderen
+/// Ports starten; im Betrieb gelten immer die Vorgaben. Die Unit-Tests geben [`Env`] direkt vor.
+fn local(var: &str, default: &str) -> String {
+    std::env::var(var)
+        .ok()
+        .filter(|v| !v.is_empty())
+        .unwrap_or_else(|| default.to_string())
+}
+
+fn ollama_url() -> String {
+    local("OMEGA_TEST_OLLAMA_URL", "http://127.0.0.1:11434")
+}
+
+fn llamacpp_url() -> String {
+    local("OMEGA_TEST_LLAMACPP_URL", "http://127.0.0.1:8081")
+}
+
+fn agent_url() -> String {
+    local("OMEGA_TEST_AGENT_URL", "http://127.0.0.1:9100")
+}
+
+fn agent_env() -> String {
+    local("OMEGA_TEST_AGENT_ENV", AGENT_ENV)
+}
+
+fn agent_toml() -> String {
+    local("OMEGA_TEST_AGENT_TOML", AGENT_TOML)
+}
+
+/// Was die Einrichtung vom System nimmt: Rechte, Paket, Adressen und Dateien des Agenten, Name
+/// des Rechners und Vorschläge. Im Betrieb aus [`Env::system`]; die Tests geben es vor, statt
+/// die Umgebung des Prozesses zu ändern.
+struct Env {
+    root: bool,
+    package: bool,
+    ollama_url: String,
+    llamacpp_url: String,
+    agent_url: String,
+    agent_env: String,
+    agent_toml: String,
+    host: String,
+    /// Vorschlag für den ersten Administrator
+    user: String,
+    /// Vorschlag für `language`
+    language: &'static str,
+}
+
+impl Env {
+    fn system() -> Self {
+        Self {
+            root: is_root(),
+            package: package_installed(),
+            ollama_url: ollama_url(),
+            llamacpp_url: llamacpp_url(),
+            agent_url: agent_url(),
+            agent_env: agent_env(),
+            agent_toml: agent_toml(),
+            host: hostname(),
+            user: std::env::var("SUDO_USER")
+                .or_else(|_| std::env::var("USER"))
+                .ok()
+                .filter(|u| !u.is_empty() && u != "root")
+                .unwrap_or_else(|| "admin".into()),
+            language: crate::i18n::system_language().code(),
+        }
+    }
+}
+
+/// Adresse ohne Schema für Meldungen, etwa 127.0.0.1:11434
+fn bare(url: &str) -> &str {
+    url.split_once("://").map_or(url, |(_, rest)| rest)
+}
+
 // ---------- Fragen ----------
 
 /// Stellt die Fragen: zuerst gilt eine Antwort aus --set, dann im Terminal die Eingabe, ohne
@@ -111,6 +185,9 @@ struct Ask {
     preset: HashMap<String, String>,
     interactive: bool,
     yes: bool,
+    /// Woher die Antworten kommen: ohne Angabe von stdin (verdeckte über das Terminal), in
+    /// Tests Zeile für Zeile aus einem vorgegebenen Text
+    input: Option<Box<dyn BufRead + Send>>,
 }
 
 impl Ask {
@@ -129,15 +206,24 @@ impl Ask {
             preset,
             interactive: std::io::stdin().is_terminal() && std::io::stdout().is_terminal(),
             yes: args.yes,
+            input: None,
         })
     }
 
-    fn line() -> Result<String> {
-        let mut s = String::new();
-        if std::io::stdin().lock().read_line(&mut s)? == 0 {
-            bail!(l!("Eingabe beendet", "input ended"));
+    fn line(&mut self) -> Result<String> {
+        match &mut self.input {
+            Some(input) => read_line(input),
+            None => read_line(&mut std::io::stdin().lock()),
         }
-        Ok(s.trim_end_matches(['\r', '\n']).to_string())
+    }
+
+    /// Eine Zeile ohne Anzeige: am Terminal mit ausgeschaltetem Echo, sonst aus der Vorgabe
+    fn hidden(&mut self, prompt: &str) -> Result<String> {
+        if self.input.is_none() {
+            return read_hidden(prompt);
+        }
+        eprint!("{prompt}");
+        self.line()
     }
 
     /// Frage mit Prüfung; `check` liefert den Wert oder die Meldung, warum er nicht geht
@@ -159,7 +245,7 @@ impl Ask {
                     _ => print!("{question}: "),
                 }
                 std::io::stdout().flush()?;
-                let input = Self::line()?;
+                let input = self.line()?;
                 let input = input.trim();
                 let value = if input.is_empty() {
                     default.unwrap_or("")
@@ -219,6 +305,17 @@ impl Ask {
         Ok(picked)
     }
 
+    /// Wie [`Self::yes_no`], aber eine Antwort aus --set gilt für jede Frage mit diesem
+    /// Schlüssel, etwa `ersetzen` für jede vorhandene Datei
+    fn yes_no_each(&mut self, key: &str, question: &str, default: bool) -> Result<bool> {
+        let preset = self.preset.get(key).cloned();
+        let answer = self.yes_no(key, question, default);
+        if let Some(v) = preset {
+            self.preset.insert(key.to_string(), v);
+        }
+        answer
+    }
+
     fn yes_no(&mut self, key: &str, question: &str, default: bool) -> Result<bool> {
         let hint = match (english(), default) {
             (false, true) => "J/n",
@@ -245,7 +342,7 @@ impl Ask {
         }
         if self.interactive && !self.yes {
             loop {
-                let v = read_hidden(&l!(
+                let v = self.hidden(&l!(
                     "{question} (wird nicht angezeigt): ",
                     "{question} (not shown): "
                 ))?;
@@ -270,11 +367,22 @@ impl Ask {
         let mut keys: Vec<String> = self
             .preset
             .keys()
+            // ersetzen gilt erst beim Schreiben, nach dieser Prüfung
+            .filter(|k| *k != "ersetzen")
             .map(|k| shown(KEY_NAMES, k).to_string())
             .collect();
         keys.sort();
         keys
     }
+}
+
+/// Eine Zeile ohne Zeilenende; Fehler, wenn die Eingabe zu Ende ist
+fn read_line(input: &mut impl BufRead) -> Result<String> {
+    let mut s = String::new();
+    if input.read_line(&mut s)? == 0 {
+        bail!(l!("Eingabe beendet", "input ended"));
+    }
+    Ok(s.trim_end_matches(['\r', '\n']).to_string())
 }
 
 /// Eine Zeile lesen, ohne sie anzuzeigen. Die Anzeige geht aus, bevor die Frage erscheint: Wer
@@ -293,7 +401,7 @@ pub(crate) fn read_hidden(prompt: &str) -> Result<String> {
         }
         eprint!("{prompt}");
         std::io::stderr().flush()?;
-        let result = Ask::line();
+        let result = read_line(&mut std::io::stdin().lock());
         if hidden {
             libc::tcsetattr(0, libc::TCSANOW, &old);
             eprintln!();
@@ -430,25 +538,26 @@ struct Found {
     agent_memory: Option<AgentMemory>,
 }
 
-async fn detect(http: &reqwest::Client, token: Option<&str>) -> Found {
+async fn detect(http: &reqwest::Client, env: &Env, token: Option<&str>) -> Found {
     let get = |url: &str| http.get(url).timeout(Duration::from_secs(2)).send();
     let count = |v: Value, field: &str| v.get(field).and_then(Value::as_array).map_or(0, Vec::len);
     let mut found = Found::default();
-    if let Ok(r) = get("http://127.0.0.1:11434/api/tags").await
+    let agent = format!("{}/v1/memory", env.agent_url);
+    if let Ok(r) = get(&format!("{}/api/tags", env.ollama_url)).await
         && let Ok(v) = r.json::<Value>().await
     {
         found.ollama = Some(count(v, "models"));
     }
-    if let Ok(r) = get("http://127.0.0.1:8081/models").await
+    if let Ok(r) = get(&format!("{}/models", env.llamacpp_url)).await
         && let Ok(v) = r.json::<Value>().await
     {
         found.llamacpp = Some(count(v, "data"));
     }
-    if let Ok(r) = get("http://127.0.0.1:9100/v1/memory").await {
+    if let Ok(r) = get(&agent).await {
         found.agent = true;
         if let Some(token) = token
             && let Ok(r) = http
-                .get("http://127.0.0.1:9100/v1/memory")
+                .get(&agent)
                 .bearer_auth(token)
                 .timeout(Duration::from_secs(5))
                 .send()
@@ -516,6 +625,7 @@ struct Mail {
 struct Ldap {
     server: String,
     encryption: String,
+    port: Option<u16>,
     base_dn: String,
     user_filter: String,
     bind_dn: Option<String>,
@@ -639,6 +749,9 @@ impl Plan {
             line("");
             line("[ldap]");
             line(&format!("server = {}", q(&l.server)));
+            if let Some(p) = l.port {
+                line(&format!("port = {p}"));
+            }
             line(&format!("encryption = {}", q(&l.encryption)));
             line(&format!("base_dn = {}", q(&l.base_dn)));
             line(&format!("user_filter = {}", q(&l.user_filter)));
@@ -740,8 +853,12 @@ pub async fn run(args: InitArgs) -> Result<()> {
     // Die Einrichtung spricht die Sprache des Systems; sie ist auch der Vorschlag für language
     crate::i18n::set_install(crate::i18n::system_language());
     let mut ask = Ask::new(&args)?;
-    let root = is_root();
-    let package = package_installed();
+    setup(&args, &mut ask, &Env::system()).await
+}
+
+/// Der Ablauf nach dem Einlesen der Schalter: Fragen, Prüfung, Schreiben
+async fn setup(args: &InitArgs, ask: &mut Ask, env: &Env) -> Result<()> {
+    let (root, package) = (env.root, env.package);
     let http = reqwest::Client::builder()
         .no_proxy()
         .redirect(reqwest::redirect::Policy::none())
@@ -754,7 +871,7 @@ pub async fn run(args: InitArgs) -> Result<()> {
 
     // Wohin geschrieben wird und wie die Pfade lauten
     let (out_dir, layout) = match (&args.output, root, package) {
-        (Some(dir), _, _) => (dir.clone(), choose_layout(&mut ask, package)?),
+        (Some(dir), _, _) => (dir.clone(), choose_layout(ask, package)?),
         (None, true, true) => (PathBuf::from(ETC), Layout::Package),
         (None, true, false) => {
             println!(
@@ -766,7 +883,7 @@ pub async fn run(args: InitArgs) -> Result<()> {
                      The files therefore go into the current directory."
                 )
             );
-            (std::env::current_dir()?, choose_layout(&mut ask, false)?)
+            (std::env::current_dir()?, choose_layout(ask, false)?)
         }
         (None, false, _) => {
             println!(
@@ -790,29 +907,35 @@ pub async fn run(args: InitArgs) -> Result<()> {
                 return Ok(());
             }
             println!();
-            (std::env::current_dir()?, choose_layout(&mut ask, package)?)
+            (std::env::current_dir()?, choose_layout(ask, package)?)
         }
     };
     let write_in_place = out_dir == Path::new(ETC);
 
     // Was läuft hier schon?
-    let token = match agent_token(Path::new(AGENT_ENV)) {
+    let agent_env = &env.agent_env;
+    let token = match agent_token(Path::new(&agent_env)) {
         Ok(t) => t,
         Err(_) => {
             println!(
                 "{}",
                 l!(
-                    "{AGENT_ENV} ist ohne Root-Rechte nicht lesbar; das Token des Agenten kommt \
+                    "{agent_env} ist ohne Root-Rechte nicht lesbar; das Token des Agenten kommt \
                      nachher als Platzhalter in die Konfiguration.",
-                    "{AGENT_ENV} is not readable without root privileges; the agent's token goes \
+                    "{agent_env} is not readable without root privileges; the agent's token goes \
                      into the configuration as a placeholder."
                 )
             );
             Some(TOKEN_PLACEHOLDER.to_string())
         }
     };
-    let found = detect(&http, token.as_deref().filter(|t| *t != TOKEN_PLACEHOLDER)).await;
-    print_found(&found, token.as_deref());
+    let found = detect(
+        &http,
+        env,
+        token.as_deref().filter(|t| *t != TOKEN_PLACEHOLDER),
+    )
+    .await;
+    print_found(&found, env, token.as_deref());
 
     let kind = match ask
         .choice(
@@ -861,7 +984,7 @@ pub async fn run(args: InitArgs) -> Result<()> {
         _ => Kind::Homelab,
     };
 
-    let host = hostname();
+    let host = &env.host;
     let default_url = match kind {
         Kind::Homelab => format!("http://{host}:8000"),
         _ => String::new(),
@@ -878,7 +1001,7 @@ pub async fn run(args: InitArgs) -> Result<()> {
     let https = public_url.starts_with("https://");
     let localhost = reqwest::Url::parse(&public_url)
         .ok()
-        .and_then(|u| u.host_str().map(|h| matches!(h, "localhost" | "127.0.0.1")))
+        .and_then(|u| u.host_str().map(|h| h == "localhost"))
         .unwrap_or(false);
     if !https && !localhost {
         println!(
@@ -904,18 +1027,14 @@ pub async fn run(args: InitArgs) -> Result<()> {
         non_empty,
     )?;
 
-    let user_default = std::env::var("SUDO_USER")
-        .or_else(|_| std::env::var("USER"))
-        .ok()
-        .filter(|u| !u.is_empty() && u != "root")
-        .unwrap_or_else(|| "admin".into());
+    let user_default = &env.user;
     let first_admin = ask.text(
         "first_admin",
         &l!(
             "Benutzername des ersten Administrators",
             "user name of the first administrator"
         ),
-        Some(&user_default),
+        Some(user_default),
         |v| {
             let v = v.trim().to_lowercase();
             if kind == Kind::Ldap {
@@ -930,7 +1049,7 @@ pub async fn run(args: InitArgs) -> Result<()> {
             }
         },
     )?;
-    let lang_default = crate::i18n::system_language().code();
+    let lang_default = env.language;
     let language = ask.text(
         "language",
         &l!(
@@ -959,12 +1078,12 @@ pub async fn run(args: InitArgs) -> Result<()> {
     };
 
     let ldap = if kind == Kind::Ldap {
-        Some(ask_ldap(&mut ask, &first_admin).await?)
+        Some(ask_ldap(ask, &first_admin).await?)
     } else {
         None
     };
     let mail = match kind {
-        Kind::HttpsMail => Some(ask_mail(&mut ask, &first_admin).await?),
+        Kind::HttpsMail => Some(ask_mail(ask, &first_admin).await?),
         Kind::Ldap
             if ask.yes_no(
                 "mail",
@@ -975,7 +1094,7 @@ pub async fn run(args: InitArgs) -> Result<()> {
                 true,
             )? =>
         {
-            Some(ask_mail(&mut ask, &first_admin).await?)
+            Some(ask_mail(ask, &first_admin).await?)
         }
         _ => None,
     };
@@ -995,7 +1114,7 @@ pub async fn run(args: InitArgs) -> Result<()> {
         .then(random_token);
 
     println!();
-    let (local, agent_gpus) = ask_local_node(&mut ask, &found, token.as_deref(), &host).await?;
+    let (local, agent_gpus) = ask_local_node(ask, env, &found, token.as_deref()).await?;
     if local.ollama.is_none() && local.llamacpp.is_none() && local.agent.is_none() {
         println!(
             "  {}",
@@ -1014,7 +1133,7 @@ pub async fn run(args: InitArgs) -> Result<()> {
         ),
         false,
     )? {
-        nodes.push(ask_remote_node(&mut ask, &http, nodes.len() + 1).await?);
+        nodes.push(ask_remote_node(ask, &http, nodes.len() + 1).await?);
         if !ask.interactive {
             break;
         }
@@ -1089,7 +1208,8 @@ pub async fn run(args: InitArgs) -> Result<()> {
         &out_dir,
         write_in_place,
         agent_gpus.as_deref(),
-        &mut ask,
+        &env.agent_toml,
+        ask,
     )?;
     print_next_steps(&plan, &out_dir, write_in_place, agent_gpus.is_some());
     Ok(())
@@ -1127,18 +1247,23 @@ fn choose_layout(ask: &mut Ask, package: bool) -> Result<Layout> {
     })
 }
 
-fn print_found(found: &Found, token: Option<&str>) {
+fn print_found(found: &Found, env: &Env, token: Option<&str>) {
+    let (ollama, llamacpp, agent) = (
+        bare(&env.ollama_url),
+        bare(&env.llamacpp_url),
+        bare(&env.agent_url),
+    );
     let mut lines = Vec::new();
     if let Some(n) = found.ollama {
         lines.push(l!(
-            "Ollama auf 127.0.0.1:11434 ({n} Modelle)",
-            "Ollama on 127.0.0.1:11434 ({n} models)"
+            "Ollama auf {ollama} ({n} Modelle)",
+            "Ollama on {ollama} ({n} models)"
         ));
     }
     if let Some(n) = found.llamacpp {
         lines.push(l!(
-            "llama-server auf 127.0.0.1:8081 ({n} Modelle)",
-            "llama-server on 127.0.0.1:8081 ({n} models)"
+            "llama-server auf {llamacpp} ({n} Modelle)",
+            "llama-server on {llamacpp} ({n} models)"
         ));
     }
     match (&found.agent_memory, found.agent) {
@@ -1152,19 +1277,19 @@ fn print_found(found: &Found, token: Option<&str>) {
                     .join("; ")
             };
             lines.push(l!(
-                "omega-agent auf 127.0.0.1:9100 ({cards})",
-                "omega-agent on 127.0.0.1:9100 ({cards})"
+                "omega-agent auf {agent} ({cards})",
+                "omega-agent on {agent} ({cards})"
             ));
         }
         (None, true) => lines.push(if token == Some(TOKEN_PLACEHOLDER) {
             l!(
-                "omega-agent auf 127.0.0.1:9100 (Token nicht lesbar)",
-                "omega-agent on 127.0.0.1:9100 (token not readable)"
+                "omega-agent auf {agent} (Token nicht lesbar)",
+                "omega-agent on {agent} (token not readable)"
             )
         } else {
             l!(
-                "omega-agent auf 127.0.0.1:9100 (Speicher nicht abrufbar)",
-                "omega-agent on 127.0.0.1:9100 (memory not available)"
+                "omega-agent auf {agent} (Speicher nicht abrufbar)",
+                "omega-agent on {agent} (memory not available)"
             )
         }),
         _ => {}
@@ -1387,6 +1512,18 @@ async fn ask_ldap(ask: &mut Ask, first_admin: &str) -> Result<Ldap> {
         ],
         "ldaps",
     )?;
+    let port = ask
+        .text(
+            "ldap_port",
+            &l!(
+                "Port (leer: Standard der Verschlüsselung)",
+                "port (empty: default of the encryption)"
+            ),
+            Some(""),
+            check_port,
+        )?
+        .parse::<u16>()
+        .ok();
     let base_dn = ask.text(
         "base_dn",
         &l!(
@@ -1438,6 +1575,7 @@ async fn ask_ldap(ask: &mut Ask, first_admin: &str) -> Result<Ldap> {
     let ldap = Ldap {
         server,
         encryption,
+        port,
         base_dn,
         user_filter,
         bind_dn,
@@ -1488,6 +1626,9 @@ async fn find_in_directory(ldap: &Ldap, username: &str) -> Result<bool> {
         q(&ldap.base_dn),
         q(&ldap.user_filter)
     );
+    if let Some(p) = ldap.port {
+        text.push_str(&format!("port = {p}\n"));
+    }
     if let (Some(dn), Some(pw)) = (&ldap.bind_dn, &ldap.bind_password) {
         text.push_str(&format!("bind_dn = {}\nbind_password = {}\n", q(dn), q(pw)));
     }
@@ -1501,37 +1642,34 @@ async fn find_in_directory(ldap: &Ldap, username: &str) -> Result<bool> {
 /// Dieser Rechner: Name, Engines, Agent und, bei mehreren Karten, welche zählen
 async fn ask_local_node(
     ask: &mut Ask,
+    env: &Env,
     found: &Found,
     token: Option<&str>,
-    host: &str,
 ) -> Result<(Node, Option<Vec<u32>>)> {
     println!("{}", l!("Dieser Rechner", "This machine"));
     let name = ask.text(
         "rechner",
         &l!("Name des Rechners", "name of the machine"),
-        Some(host),
+        Some(&env.host),
         check_node_name,
     )?;
-    let ollama = engine(
-        ask,
-        "ollama",
-        "Ollama",
-        found.ollama,
-        "http://127.0.0.1:11434",
-    )?;
+    let ollama = engine(ask, "ollama", "Ollama", found.ollama, &env.ollama_url)?;
     let llamacpp = engine(
         ask,
         "llamacpp",
         "llama-server",
         found.llamacpp,
-        "http://127.0.0.1:8081",
+        &env.llamacpp_url,
     )?;
+    let agent_url = &env.agent_url;
+    let agent_env = &env.agent_env;
     let use_agent = match (found.agent, token) {
         (true, Some(_)) => ask.yes_no(
             "agent",
             &l!(
-                "Den Agenten auf 127.0.0.1:9100 nutzen (Speicher, vLLM)?",
-                "Use the agent on 127.0.0.1:9100 (memory, vLLM)?"
+                "Den Agenten auf {} nutzen (Speicher, vLLM)?",
+                "Use the agent on {} (memory, vLLM)?",
+                bare(agent_url)
             ),
             true,
         )?,
@@ -1539,8 +1677,8 @@ async fn ask_local_node(
             println!(
                 "  {}",
                 l!(
-                    "Ein Agent läuft, aber {AGENT_ENV} fehlt; ohne Token geht es nicht.",
-                    "An agent is running, but {AGENT_ENV} is missing; it does not work without a token."
+                    "Ein Agent läuft, aber {agent_env} fehlt; ohne Token geht es nicht.",
+                    "An agent is running, but {agent_env} is missing; it does not work without a token."
                 )
             );
             false
@@ -1549,7 +1687,7 @@ async fn ask_local_node(
     };
     let agent = use_agent.then(|| {
         (
-            "http://127.0.0.1:9100".to_string(),
+            agent_url.clone(),
             token.unwrap_or(TOKEN_PLACEHOLDER).to_string(),
         )
     });
@@ -1845,7 +1983,7 @@ fn write_file(path: &Path, text: &str, in_place: bool, mode: u32, ask: &mut Ask)
                 "  {}",
                 l!("gesichert: {}", "backed up: {}", backup.display())
             );
-        } else if !ask.yes_no(
+        } else if !ask.yes_no_each(
             "ersetzen",
             &l!(
                 "{} gibt es schon. Ersetzen?",
@@ -1904,6 +2042,7 @@ fn write_files(
     out_dir: &Path,
     in_place: bool,
     gpus: Option<&[u32]>,
+    agent_toml: &str,
     ask: &mut Ask,
 ) -> Result<()> {
     std::fs::create_dir_all(out_dir)?;
@@ -1926,22 +2065,22 @@ fn write_files(
         )?;
     }
     if let Some(gpus) = gpus {
-        match std::fs::read_to_string(AGENT_TOML) {
+        match std::fs::read_to_string(agent_toml) {
             Ok(text) => match agent_toml_with_gpus(&text, gpus) {
                 Some(new) => write_file(&out_dir.join("agent.toml"), &new, in_place, 0o644, ask)?,
                 None => println!(
                     "  {}",
                     l!(
-                        "{AGENT_TOML} hat schon einen Abschnitt [memory]; dort gpus = {gpus:?} selbst setzen",
-                        "{AGENT_TOML} already has a section [memory]; set gpus = {gpus:?} there yourself"
+                        "{agent_toml} hat schon einen Abschnitt [memory]; dort gpus = {gpus:?} selbst setzen",
+                        "{agent_toml} already has a section [memory]; set gpus = {gpus:?} there yourself"
                     )
                 ),
             },
             Err(e) => println!(
                 "  {}",
                 l!(
-                    "{AGENT_TOML} nicht lesbar ({e}); dort [memory] gpus = {gpus:?} selbst setzen",
-                    "{AGENT_TOML} not readable ({e}); set [memory] gpus = {gpus:?} there yourself"
+                    "{agent_toml} nicht lesbar ({e}); dort [memory] gpus = {gpus:?} selbst setzen",
+                    "{agent_toml} not readable ({e}); set [memory] gpus = {gpus:?} there yourself"
                 )
             ),
         }
@@ -2131,6 +2270,7 @@ mod tests {
                 p.ldap = Some(Ldap {
                     server: "ldap.example.org".into(),
                     encryption: "ldaps".into(),
+                    port: Some(1636),
                     base_dn: "dc=example,dc=org".into(),
                     user_filter: "(uid={username})".into(),
                     bind_dn: Some("cn=omega,dc=example,dc=org".into()),
@@ -2254,5 +2394,1056 @@ mod tests {
         let mut ask = Ask::new(&args).unwrap();
         ask.interactive = false;
         assert!(ask.text("public_url", "Adresse", None, check_url).is_err());
+    }
+
+    // ---------- Fragen mit vorgegebener Eingabe ----------
+
+    fn args(set: &[&str], yes: bool, output: Option<&Path>) -> InitArgs {
+        InitArgs {
+            set: set.iter().map(|s| s.to_string()).collect(),
+            yes,
+            output: output.map(Path::to_path_buf),
+        }
+    }
+
+    /// Wie im Terminal: die Antworten kommen Zeile für Zeile aus `lines`
+    fn scripted(args: &InitArgs, lines: &[&str]) -> Ask {
+        let mut ask = Ask::new(args).unwrap();
+        ask.interactive = true;
+        let text: String = lines.iter().map(|l| format!("{l}\n")).collect();
+        ask.input = Some(Box::new(std::io::Cursor::new(text.into_bytes())));
+        ask
+    }
+
+    /// Ohne Terminal (Pipe, Docker); stdin wird nie gelesen
+    fn piped(args: &InitArgs) -> Ask {
+        let mut ask = scripted(args, &[]);
+        ask.interactive = false;
+        ask
+    }
+
+    fn options(ids: &[&str]) -> Vec<(&'static str, String)> {
+        ids.iter()
+            .map(|id| (&*id.to_string().leak(), format!("Möglichkeit {id}")))
+            .collect()
+    }
+
+    #[test]
+    fn set_accepts_german_and_english_keys_and_reports_unused_ones() {
+        let a = args(
+            &[
+                "deployment=team",
+                "paths=package",
+                "smtp_password= mit Leerzeichen ",
+                "tippfehler=1",
+                "more_machines=j",
+            ],
+            false,
+            None,
+        );
+        let mut ask = piped(&a);
+        let kinds = options(&["heimnetz", "https", "ldap", "team"]);
+        assert_eq!(
+            ask.choice("einsatz", "Einsatz", &kinds, "heimnetz")
+                .unwrap(),
+            "team"
+        );
+        // Auch die Auswahl gibt es auf Englisch
+        let layouts = options(&["paket", "lokal"]);
+        assert_eq!(
+            ask.choice("pfade", "Pfade", &layouts, "lokal").unwrap(),
+            "paket"
+        );
+        // Passwörter kommen unverändert, ohne Kürzen
+        assert_eq!(
+            ask.secret("smtp_passwort", "Passwort", false).unwrap(),
+            " mit Leerzeichen "
+        );
+        // Unbenutzte Schlüssel erscheinen in der Sprache der Einrichtung, sortiert
+        assert_eq!(ask.unused(), vec!["tippfehler", "weitere_rechner"]);
+        // Eine Antwort gilt nur für eine Frage
+        assert!(ask.yes_no("weitere_rechner", "Weitere?", false).unwrap());
+        assert!(
+            ask.yes_no("weitere_rechner", "Weitere?", false)
+                .unwrap_err()
+                .to_string()
+                .contains("--set weitere_rechner=")
+        );
+        // Ohne Gleichheitszeichen ist --set ein Fehler
+        let err = Ask::new(&args(&["ohne-gleich"], false, None))
+            .err()
+            .unwrap();
+        assert!(err.to_string().contains("erwartet schlüssel=wert"), "{err}");
+    }
+
+    #[test]
+    fn invalid_preset_names_the_key() {
+        let mut ask = piped(&args(&["einsatz=7", "smtp_port=abc"], false, None));
+        let kinds = options(&["heimnetz", "https"]);
+        let err = ask
+            .choice("einsatz", "Einsatz", &kinds, "heimnetz")
+            .unwrap_err()
+            .to_string();
+        assert!(
+            err.contains("--set einsatz: 1 bis 2 oder heimnetz, https"),
+            "{err}"
+        );
+        let err = ask
+            .text("smtp_port", "Port", Some(""), check_port)
+            .unwrap_err()
+            .to_string();
+        assert!(err.starts_with("--set smtp_port:"), "{err}");
+    }
+
+    #[test]
+    fn yes_takes_the_suggestions_even_at_a_terminal() {
+        // Mit --yes wird auch am Terminal nichts gelesen
+        let mut ask = scripted(&args(&[], true, None), &[]);
+        assert_eq!(
+            ask.text("listen", "Adresse", Some("0.0.0.0:8000"), non_empty)
+                .unwrap(),
+            "0.0.0.0:8000"
+        );
+        assert!(ask.yes_no("schreiben", "Schreiben?", true).unwrap());
+        assert!(!ask.yes_no("metrics", "Metriken?", false).unwrap());
+        let kinds = options(&["heimnetz", "https"]);
+        assert_eq!(
+            ask.choice("einsatz", "Einsatz", &kinds, "https").unwrap(),
+            "https"
+        );
+        // Leerer Vorschlag bleibt leer
+        assert_eq!(
+            ask.text("smtp_port", "Port", Some(""), check_port).unwrap(),
+            ""
+        );
+        // Optionale Passwörter bleiben leer, Pflichtangaben fehlen weiterhin
+        assert_eq!(ask.secret("bind_passwort", "Passwort", true).unwrap(), "");
+        let err = ask
+            .secret("agent_token", "Token", false)
+            .unwrap_err()
+            .to_string();
+        assert!(err.contains("Angabe fehlt: --set agent_token="), "{err}");
+        let err = ask
+            .text("smtp_server", "SMTP-Server", None, non_empty)
+            .unwrap_err()
+            .to_string();
+        assert!(err.contains("Angabe fehlt: --set smtp_server="), "{err}");
+        // Ein Vorschlag, der die Prüfung nicht besteht, ist ein Fehler mit dem Schlüssel
+        let err = ask
+            .text("reserve_mb", "Reserve", Some("viel"), check_number)
+            .unwrap_err()
+            .to_string();
+        assert_eq!(err, "reserve_mb: eine Zahl (MB)");
+    }
+
+    #[test]
+    fn without_terminal_and_without_yes_every_question_needs_an_answer() {
+        let mut ask = piped(&args(&[], false, None));
+        let err = ask
+            .text("listen", "Adresse", Some("0.0.0.0:8000"), non_empty)
+            .unwrap_err()
+            .to_string();
+        assert!(
+            err.contains("ohne Terminal: Antwort mit --set listen=… angeben, oder --yes"),
+            "{err}"
+        );
+        let err = ask
+            .choice("pfade", "Pfade", &options(&["paket", "lokal"]), "lokal")
+            .unwrap_err()
+            .to_string();
+        assert!(err.contains("--set pfade="), "{err}");
+        let err = ask
+            .secret("smtp_passwort", "Passwort", false)
+            .unwrap_err()
+            .to_string();
+        assert!(err.contains("--set smtp_passwort="), "{err}");
+    }
+
+    #[test]
+    fn terminal_asks_again_until_the_answer_is_valid() {
+        let mut ask = scripted(
+            &args(&[], false, None),
+            &[
+                "ftp://x",
+                "http://",
+                "",
+                "https://ai.example.org/",
+                "  ",
+                "abc",
+            ],
+        );
+        // Ungültiges wird erneut gefragt, ohne Vorschlag auch eine leere Antwort
+        assert_eq!(
+            ask.text("public_url", "Adresse", None, check_url).unwrap(),
+            "https://ai.example.org"
+        );
+        // Leer (auch nur Leerzeichen) nimmt den Vorschlag
+        assert_eq!(
+            ask.text("listen", "Adresse", Some("0.0.0.0:8000"), non_empty)
+                .unwrap(),
+            "0.0.0.0:8000"
+        );
+        // Danach ist die Eingabe zu Ende
+        assert_eq!(
+            ask.text("bind_dn", "Dienstkonto", Some(""), |v| Ok(v.to_string()))
+                .unwrap(),
+            "abc"
+        );
+        let err = ask
+            .text("listen", "Adresse", Some("x"), non_empty)
+            .unwrap_err()
+            .to_string();
+        assert_eq!(err, "Eingabe beendet");
+    }
+
+    #[test]
+    fn terminal_choice_by_number_or_name_in_both_languages() {
+        let mut ask = scripted(
+            &args(&[], false, None),
+            &["0", "5", "x", "3", "homelab", "", "lokal", "package"],
+        );
+        let kinds = options(&["heimnetz", "https", "ldap", "team"]);
+        // 0, 5 und x sind ungültig, 3 ist ldap
+        assert_eq!(
+            ask.choice("einsatz", "Einsatz", &kinds, "heimnetz")
+                .unwrap(),
+            "ldap"
+        );
+        assert_eq!(
+            ask.choice("einsatz", "Einsatz", &kinds, "https").unwrap(),
+            "heimnetz"
+        );
+        // Leer nimmt den Vorschlag, als Nummer angezeigt
+        assert_eq!(
+            ask.choice("einsatz", "Einsatz", &kinds, "team").unwrap(),
+            "team"
+        );
+        let layouts = options(&["paket", "lokal"]);
+        assert_eq!(
+            ask.choice("pfade", "Pfade", &layouts, "paket").unwrap(),
+            "lokal"
+        );
+        assert_eq!(
+            ask.choice("pfade", "Pfade", &layouts, "lokal").unwrap(),
+            "paket"
+        );
+    }
+
+    #[test]
+    fn terminal_yes_no_accepts_both_languages() {
+        let mut ask = scripted(
+            &args(&[], false, None),
+            &[
+                "vielleicht",
+                "JA",
+                "",
+                "",
+                "no",
+                "Yes",
+                "0",
+                "1",
+                "true",
+                "N",
+            ],
+        );
+        assert!(ask.yes_no("metrics", "Metriken?", false).unwrap());
+        assert!(!ask.yes_no("metrics", "Metriken?", false).unwrap());
+        assert!(ask.yes_no("schreiben", "Schreiben?", true).unwrap());
+        assert!(!ask.yes_no("schreiben", "Schreiben?", true).unwrap());
+        assert!(ask.yes_no("x", "x?", false).unwrap());
+        assert!(!ask.yes_no("x", "x?", true).unwrap());
+        assert!(ask.yes_no("x", "x?", false).unwrap());
+        assert!(ask.yes_no("x", "x?", false).unwrap());
+        assert!(!ask.yes_no("x", "x?", true).unwrap());
+    }
+
+    #[test]
+    fn terminal_secret_must_not_be_empty_unless_optional() {
+        let mut ask = scripted(&args(&[], false, None), &["", "", " geheim ", ""]);
+        // Die erste leere Antwort wird erneut gefragt; Leerzeichen gehören zum Passwort
+        assert_eq!(
+            ask.secret("agent_token", "Token", false).unwrap(),
+            " geheim "
+        );
+        assert_eq!(ask.secret("bind_passwort", "Passwort", true).unwrap(), "");
+        assert_eq!(
+            ask.secret("smtp_passwort", "Passwort", false)
+                .unwrap_err()
+                .to_string(),
+            "Eingabe beendet"
+        );
+    }
+
+    #[test]
+    fn preset_wins_over_the_terminal() {
+        // Mit Antwort aus --set wird nichts gelesen, auch keine Auswahl angezeigt
+        let mut ask = scripted(
+            &args(
+                &["einsatz=https", "agent_token=t", "listen=1.2.3.4:5"],
+                false,
+                None,
+            ),
+            &[],
+        );
+        let kinds = options(&["heimnetz", "https"]);
+        assert_eq!(
+            ask.choice("einsatz", "Einsatz", &kinds, "heimnetz")
+                .unwrap(),
+            "https"
+        );
+        assert_eq!(ask.secret("agent_token", "Token", false).unwrap(), "t");
+        assert_eq!(
+            ask.text("listen", "Adresse", Some("x"), non_empty).unwrap(),
+            "1.2.3.4:5"
+        );
+        assert!(ask.unused().is_empty());
+    }
+
+    // ---------- Prüfungen ----------
+
+    #[test]
+    fn checks_accept_valid_and_explain_invalid_answers() {
+        assert_eq!(non_empty("x").unwrap(), "x");
+        assert_eq!(non_empty("").unwrap_err(), "darf nicht leer sein");
+
+        assert_eq!(
+            check_url("https://ai.example.org//").unwrap(),
+            "https://ai.example.org"
+        );
+        assert_eq!(
+            check_url("http://127.0.0.1:11434").unwrap(),
+            "http://127.0.0.1:11434"
+        );
+        for bad in ["ftp://x", "ai.example.org", "http://", ""] {
+            assert!(check_url(bad).is_err(), "{bad}");
+        }
+
+        assert_eq!(check_port("").unwrap(), "");
+        assert_eq!(check_port("587").unwrap(), "587");
+        assert_eq!(check_port("65535").unwrap(), "65535");
+        for bad in ["0", "65536", "-1", "abc"] {
+            assert_eq!(
+                check_port(bad).unwrap_err(),
+                "eine Portnummer oder leer",
+                "{bad}"
+            );
+        }
+
+        assert_eq!(check_number("0").unwrap(), "0");
+        assert_eq!(check_number("024576").unwrap(), "24576");
+        for bad in ["", "-1", "1.5", "24 GB"] {
+            assert!(check_number(bad).is_err(), "{bad}");
+        }
+
+        assert_eq!(check_node_name("gpu-1_a.lan").unwrap(), "gpu-1_a.lan");
+        for bad in ["", "mein rechner", "gpü", "a/b"] {
+            assert!(check_node_name(bad).is_err(), "{bad}");
+        }
+    }
+
+    #[test]
+    fn helpers_for_names_addresses_and_agent_answers() {
+        assert_eq!(canonical(KEY_NAMES, "deployment"), "einsatz");
+        assert_eq!(canonical(KEY_NAMES, "einsatz"), "einsatz");
+        assert_eq!(canonical(KEY_NAMES, "public_url"), "public_url");
+        assert_eq!(canonical(CHOICE_NAMES, "homelab"), "heimnetz");
+        // Die Tests laufen auf Deutsch
+        assert_eq!(shown(KEY_NAMES, "einsatz"), "einsatz");
+        assert_eq!(bare("http://127.0.0.1:11434"), "127.0.0.1:11434");
+        assert_eq!(bare("gpu1:9100"), "gpu1:9100");
+        assert_eq!(list(&["a", "b\"c"]), "[\"a\", 'b\"c']");
+        let t = random_token();
+        assert_eq!(t.len(), 64);
+        assert!(t.bytes().all(|b| b.is_ascii_hexdigit()));
+        let (total, gpus) = memory_of(&serde_json::json!({
+            "total_mb": 49152,
+            "gpus": [
+                { "index": 0, "name": "A", "total_mb": 24576 },
+                { "index": 1, "total_mb": 24576 },
+                { "name": "ohne Nummer" }
+            ]
+        }));
+        assert_eq!(total, 49152);
+        assert_eq!(
+            gpus,
+            vec![(0, "A".to_string(), 24576), (1, String::new(), 24576)]
+        );
+        assert_eq!(memory_of(&serde_json::json!({})), (0, Vec::new()));
+        assert!(!hostname().is_empty());
+    }
+
+    // ---------- Ganze Einrichtung ----------
+
+    /// Ollama, llama-server und ein Agent mit zwei Karten unter einer Adresse, wie die
+    /// Attrappen in tests/multispark/init_test.py
+    async fn fake_machine() -> String {
+        use axum::{
+            Json, Router,
+            http::{HeaderMap, StatusCode},
+            routing::get,
+        };
+        use serde_json::json;
+        let app = Router::new()
+            .route(
+                "/api/tags",
+                get(|| async { Json(json!({ "models": [{ "name": "a" }, { "name": "b" }] })) }),
+            )
+            .route(
+                "/models",
+                get(|| async { Json(json!({ "data": [{ "id": "x" }] })) }),
+            )
+            .route(
+                "/v1/memory",
+                get(|headers: HeaderMap| async move {
+                    if headers.get("authorization").and_then(|v| v.to_str().ok())
+                        != Some("Bearer geheim-token")
+                    {
+                        return (StatusCode::UNAUTHORIZED, Json(json!({ "error": "token" })));
+                    }
+                    (
+                        StatusCode::OK,
+                        Json(json!({ "total_mb": 49152, "gpus": [
+                            { "index": 0, "name": "Karte A", "total_mb": 24576 },
+                            { "index": 1, "name": "Karte B", "total_mb": 24576 }
+                        ] })),
+                    )
+                }),
+            );
+        let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let url = format!("http://{}", listener.local_addr().unwrap());
+        tokio::spawn(async move { axum::serve(listener, app).await.unwrap() });
+        url
+    }
+
+    /// Hier läuft nichts: Verbindungen werden sofort abgewiesen
+    const NOTHING: &str = "http://127.0.0.1:1";
+
+    /// Eigenes Verzeichnis mit agent.env (Token geheim-token) und agent.toml des Agenten
+    fn workdir() -> PathBuf {
+        let dir = std::env::temp_dir().join(format!("omega-init-{}", rand::random::<u64>()));
+        std::fs::create_dir_all(&dir).unwrap();
+        std::fs::write(
+            dir.join("agent.env"),
+            "OMEGA_AGENT_TOKEN=\"geheim-token\"\n",
+        )
+        .unwrap();
+        std::fs::write(
+            dir.join("agent.toml"),
+            "listen = \"0.0.0.0:9100\"\nlog_dir = \"/var/log/omega-agent\"\n",
+        )
+        .unwrap();
+        dir
+    }
+
+    /// Ohne Root-Rechte und ohne Paket, Engines und Agent unter `url`
+    fn test_env(dir: &Path, url: &str) -> Env {
+        Env {
+            root: false,
+            package: false,
+            ollama_url: url.into(),
+            llamacpp_url: url.into(),
+            agent_url: url.into(),
+            agent_env: dir.join("agent.env").display().to_string(),
+            agent_toml: dir.join("agent.toml").display().to_string(),
+            host: "pc".into(),
+            user: "admin".into(),
+            language: "de",
+        }
+    }
+
+    fn read(path: &Path) -> String {
+        std::fs::read_to_string(path).unwrap_or_else(|e| panic!("{}: {e}", path.display()))
+    }
+
+    fn toml_of(path: &Path) -> toml::Table {
+        toml::from_str(&read(path)).unwrap()
+    }
+
+    fn mode(path: &Path) -> u32 {
+        use std::os::unix::fs::PermissionsExt;
+        std::fs::metadata(path).unwrap().permissions().mode() & 0o777
+    }
+
+    fn files(dir: &Path) -> Vec<String> {
+        let mut names: Vec<String> = std::fs::read_dir(dir)
+            .unwrap()
+            .map(|e| e.unwrap().file_name().to_string_lossy().to_string())
+            .collect();
+        names.sort();
+        names
+    }
+
+    #[tokio::test]
+    async fn homelab_without_terminal_writes_configuration_and_chosen_card() {
+        let url = fake_machine().await;
+        let dir = workdir();
+        let env = test_env(&dir, &url);
+        let out = dir.join("heim");
+        let a = args(
+            &[
+                "pfade=lokal",
+                "first_admin=anna",
+                "karten=1",
+                "metrics=j",
+                "llamacpp=n",
+            ],
+            true,
+            Some(&out),
+        );
+        let mut ask = piped(&a);
+        setup(&a, &mut ask, &env).await.unwrap();
+        assert_eq!(
+            files(&out),
+            vec!["agent.toml", "config.toml", "metrics-token"]
+        );
+        let cfg = toml_of(&out.join("config.toml"));
+        assert_eq!(cfg["listen"].as_str(), Some("0.0.0.0:8000"));
+        assert_eq!(cfg["database"].as_str(), Some("omega.db"));
+        assert_eq!(cfg["first_admin"].as_str(), Some("anna"));
+        assert_eq!(cfg["language"].as_str(), Some("de"));
+        assert_eq!(cfg["ui"]["public_url"].as_str(), Some("http://pc:8000"));
+        assert_eq!(cfg["ui"]["secure_cookie"].as_bool(), Some(false));
+        // Ohne HTTPS keine Passkeys
+        assert_eq!(
+            cfg["auth"]["methods"],
+            toml::Value::Array(vec!["password".into(), "totp".into()])
+        );
+        assert_eq!(cfg["auth"]["registration"].as_str(), Some("local"));
+        assert_eq!(cfg["metrics"]["token_file"].as_str(), Some("metrics-token"));
+        assert_eq!(cfg["recording"]["key_file"].as_str(), Some("recording.key"));
+        let node = &cfg["nodes"].as_array().unwrap()[0];
+        assert_eq!(node["name"].as_str(), Some("pc"));
+        assert_eq!(node["memory_reserve_mb"].as_integer(), Some(2000));
+        assert!(node.get("memory_total_mb").is_none());
+        assert_eq!(node["agent"]["url"].as_str(), Some(url.as_str()));
+        assert_eq!(node["agent"]["token"].as_str(), Some("geheim-token"));
+        assert_eq!(node["ollama"]["url"].as_str(), Some(url.as_str()));
+        assert!(node.get("llamacpp").is_none());
+        // Geheimnisse nur für den eigenen Benutzer, das Token in eigener Datei
+        assert_eq!(mode(&out.join("config.toml")), 0o600);
+        assert_eq!(mode(&out.join("metrics-token")), 0o600);
+        let token = read(&out.join("metrics-token"));
+        assert!(token.ends_with('\n') && token.trim().len() == 64, "{token}");
+        // agent.toml: die des Agenten mit der gewählten Karte
+        let agent = read(&out.join("agent.toml"));
+        assert!(agent.starts_with("listen = \"0.0.0.0:9100\"\n"), "{agent}");
+        assert!(agent.ends_with("[memory]\ngpus = [1]\n"), "{agent}");
+        assert_eq!(mode(&out.join("agent.toml")), 0o644);
+        assert!(ask.unused().is_empty());
+
+        // Noch einmal: vorhandene Dateien werden nur mit Zustimmung ersetzt
+        let a = args(&["pfade=lokal", "llamacpp=n"], true, Some(&out));
+        let err = setup(&a, &mut piped(&a), &env).await.unwrap_err();
+        assert!(
+            format!("{err:#}").contains("config.toml nicht ersetzt; abgebrochen"),
+            "{err:#}"
+        );
+        assert!(read(&out.join("config.toml")).contains("anna"));
+        // ersetzen=j gilt für jede vorhandene Datei, hier config.toml, metrics-token und
+        // agent.toml; ein halb geschriebenes Verzeichnis wäre schlimmer als keins
+        let a = args(
+            &[
+                "pfade=lokal",
+                "llamacpp=n",
+                "ersetzen=j",
+                "tippfehler=1",
+                "metrics=j",
+                "karten=0",
+            ],
+            true,
+            Some(&out),
+        );
+        let mut ask = piped(&a);
+        setup(&a, &mut ask, &env).await.unwrap();
+        assert_eq!(ask.unused(), vec!["tippfehler"]);
+        assert!(read(&out.join("config.toml")).contains("first_admin = \"admin\""));
+        assert!(read(&out.join("agent.toml")).contains("gpus = [0]"));
+
+        // Mit schreiben=n entsteht nichts
+        let fresh = dir.join("nichts");
+        let a = args(&["pfade=lokal", "schreiben=n"], true, Some(&fresh));
+        setup(&a, &mut piped(&a), &env).await.unwrap();
+        assert!(!fresh.exists());
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[tokio::test]
+    async fn agent_toml_with_memory_section_or_missing_is_left_to_the_admin() {
+        let url = fake_machine().await;
+        let dir = workdir();
+        let env = test_env(&dir, &url);
+        std::fs::write(
+            dir.join("agent.toml"),
+            "listen = \"0.0.0.0:9100\"\n\n[memory]\ngpus = [0]\n",
+        )
+        .unwrap();
+        let out = dir.join("mit-memory");
+        let a = args(&["pfade=lokal", "karten=0"], true, Some(&out));
+        setup(&a, &mut piped(&a), &env).await.unwrap();
+        assert_eq!(files(&out), vec!["config.toml"]);
+        std::fs::remove_file(dir.join("agent.toml")).unwrap();
+        let out = dir.join("ohne-agent-toml");
+        let a = args(&["pfade=lokal", "karten=0"], true, Some(&out));
+        setup(&a, &mut piped(&a), &env).await.unwrap();
+        assert_eq!(files(&out), vec!["config.toml"]);
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[tokio::test]
+    async fn https_for_the_package_with_unreadable_token_and_english_keys() {
+        let url = fake_machine().await;
+        let dir = workdir();
+        let mut env = test_env(&dir, &url);
+        // Ein Verzeichnis statt agent.env: nicht lesbar, auch für root
+        env.agent_env = dir.display().to_string();
+        let out = dir.join("https");
+        let a = args(
+            &[
+                "deployment=https",
+                "public_url=https://ai.example.org",
+                "paths=package",
+                "smtp_server=mail.example.org",
+                "smtp_encryption=starttls",
+                "smtp_user=ai@example.org",
+                "smtp_password=pw",
+                "first_admin=root-ersatz",
+                "metrics=n",
+                "memory_mb=8000",
+            ],
+            true,
+            Some(&out),
+        );
+        let mut ask = piped(&a);
+        setup(&a, &mut ask, &env).await.unwrap();
+        // Mit Agent fragt es nicht nach dem Speicher
+        assert_eq!(ask.unused(), vec!["speicher_mb"]);
+        assert_eq!(files(&out), vec!["config.toml", "smtp-password"]);
+        let cfg = toml_of(&out.join("config.toml"));
+        assert_eq!(cfg["listen"].as_str(), Some("127.0.0.1:8000"));
+        assert_eq!(cfg["database"].as_str(), Some("/var/lib/omega/omega.db"));
+        assert_eq!(cfg["ui"]["secure_cookie"].as_bool(), Some(true));
+        assert_eq!(
+            cfg["auth"]["methods"],
+            toml::Value::Array(vec!["passkey".into(), "totp".into(), "magic_link".into()])
+        );
+        assert_eq!(cfg["auth"]["verify_email"].as_bool(), Some(true));
+        let mail = &cfg["mail"];
+        assert_eq!(mail["smtp_server"].as_str(), Some("mail.example.org"));
+        assert_eq!(mail["encryption"].as_str(), Some("starttls"));
+        assert!(mail.get("smtp_port").is_none());
+        assert_eq!(mail["username"].as_str(), Some("ai@example.org"));
+        assert_eq!(
+            mail["password_file"].as_str(),
+            Some("/etc/omega/smtp-password")
+        );
+        assert_eq!(
+            mail["from"].as_str(),
+            Some("Omega AI Proxy <ai@example.org>")
+        );
+        assert_eq!(mail["templates"].as_str(), Some("/var/lib/omega/mail"));
+        assert!(cfg.get("metrics").is_none());
+        let node = &cfg["nodes"].as_array().unwrap()[0];
+        assert_eq!(node["agent"]["token"].as_str(), Some(TOKEN_PLACEHOLDER));
+        assert_eq!(read(&out.join("smtp-password")), "pw\n");
+        assert_eq!(mode(&out.join("smtp-password")), 0o600);
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[tokio::test]
+    async fn ldap_without_mail_keeps_port_and_service_account() {
+        let url = fake_machine().await;
+        let dir = workdir();
+        let env = test_env(&dir, &url);
+        let out = dir.join("ldap");
+        let a = args(
+            &[
+                "einsatz=ldap",
+                "public_url=http://localhost:8000",
+                "pfade=lokal",
+                "ldap_server=ldap.example.org",
+                "ldap_verschluesselung=starttls",
+                "ldap_port=1389",
+                "base_dn=dc=example,dc=org",
+                "bind_dn=cn=svc,dc=example,dc=org",
+                "bind_passwort=x",
+                "mail=n",
+                "first_admin=Anna.M",
+            ],
+            true,
+            Some(&out),
+        );
+        setup(&a, &mut piped(&a), &env).await.unwrap();
+        // Alle Karten zählen: keine agent.toml
+        assert_eq!(files(&out), vec!["config.toml"]);
+        let cfg = toml_of(&out.join("config.toml"));
+        assert_eq!(cfg["first_admin"].as_str(), Some("anna.m"));
+        assert_eq!(cfg["auth"]["registration"].as_str(), Some("ldap"));
+        // localhost bekommt Passkeys; ohne Mail kein Link per Mail
+        assert_eq!(
+            cfg["auth"]["methods"],
+            toml::Value::Array(vec!["passkey".into(), "totp".into()])
+        );
+        let ldap = &cfg["ldap"];
+        assert_eq!(ldap["server"].as_str(), Some("ldap.example.org"));
+        assert_eq!(ldap["port"].as_integer(), Some(1389));
+        assert_eq!(ldap["encryption"].as_str(), Some("starttls"));
+        assert_eq!(ldap["base_dn"].as_str(), Some("dc=example,dc=org"));
+        assert_eq!(ldap["user_filter"].as_str(), Some("(uid={username})"));
+        assert_eq!(ldap["bind_dn"].as_str(), Some("cn=svc,dc=example,dc=org"));
+        assert_eq!(ldap["bind_password"].as_str(), Some("x"));
+        assert!(cfg.get("mail").is_none());
+        let node = &cfg["nodes"].as_array().unwrap()[0];
+        assert_eq!(node["llamacpp"]["url"].as_str(), Some(url.as_str()));
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[tokio::test]
+    async fn team_with_another_machine() {
+        let url = fake_machine().await;
+        let dir = workdir();
+        let env = test_env(&dir, &url);
+        let out = dir.join("team");
+        let a = args(
+            &[
+                "einsatz=team",
+                "public_url=https://ai.example.org",
+                "pfade=lokal",
+                "weitere_rechner=j",
+                &format!("agent_url={url}"),
+                "agent_token=geheim-token",
+                "ollama=n",
+                "llamacpp=n",
+                "agent=n",
+                "speicher_mb=4000",
+            ],
+            true,
+            Some(&out),
+        );
+        setup(&a, &mut piped(&a), &env).await.unwrap();
+        let cfg = toml_of(&out.join("config.toml"));
+        assert_eq!(cfg["auth"]["registration"].as_str(), Some("none"));
+        assert_eq!(cfg["auth"]["min_password_length"].as_integer(), Some(12));
+        let nodes = cfg["nodes"].as_array().unwrap();
+        assert_eq!(nodes.len(), 2);
+        // Dieser Rechner ohne Engine, nur mit dem angegebenen Speicher
+        assert_eq!(nodes[0]["memory_total_mb"].as_integer(), Some(4000));
+        assert!(nodes[0].get("agent").is_none() && nodes[0].get("ollama").is_none());
+        // Der weitere Rechner mit seinem Agenten und Ollama auf demselben Rechner
+        assert_eq!(nodes[1]["name"].as_str(), Some("gpu2"));
+        assert_eq!(nodes[1]["memory_reserve_mb"].as_integer(), Some(2000));
+        assert_eq!(nodes[1]["agent"]["url"].as_str(), Some(url.as_str()));
+        assert_eq!(nodes[1]["agent"]["token"].as_str(), Some("geheim-token"));
+        assert_eq!(
+            nodes[1]["ollama"]["url"].as_str(),
+            Some("http://127.0.0.1:11434")
+        );
+
+        // Falsches Token oder nicht erreichbarer Agent: nur ein Hinweis, er kommt trotzdem hinein
+        for (agent, token) in [(url.as_str(), "falsch"), (NOTHING, "x")] {
+            let out = dir.join(format!("team-{token}"));
+            let a = args(
+                &[
+                    "einsatz=team",
+                    "public_url=https://ai.example.org",
+                    "pfade=lokal",
+                    "weitere_rechner=j",
+                    &format!("agent_url={agent}"),
+                    &format!("agent_token={token}"),
+                    "speicher_mb=4000",
+                ],
+                true,
+                Some(&out),
+            );
+            setup(&a, &mut piped(&a), &env).await.unwrap();
+            let cfg = toml_of(&out.join("config.toml"));
+            assert_eq!(
+                cfg["nodes"][1]["agent"]["token"].as_str(),
+                Some(token),
+                "{agent}"
+            );
+        }
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[tokio::test]
+    async fn errors_without_terminal() {
+        let dir = workdir();
+        let env = test_env(&dir, NOTHING);
+        let out = dir.join("f");
+        let run = |set: &[&str], yes: bool| {
+            let a = args(set, yes, Some(&out));
+            let env = &env;
+            async move {
+                let mut ask = piped(&a);
+                format!("{:#}", setup(&a, &mut ask, env).await.unwrap_err())
+            }
+        };
+        let err = run(&[], false).await;
+        assert!(
+            err.contains("ohne Terminal: Antwort mit --set pfade="),
+            "{err}"
+        );
+        let err = run(&["einsatz=https", "pfade=lokal"], true).await;
+        assert!(err.contains("Angabe fehlt: --set public_url="), "{err}");
+        let err = run(&["pfade=lokal", "public_url=ftp://x"], true).await;
+        assert!(err.starts_with("--set public_url:"), "{err}");
+        let err = run(
+            &[
+                "einsatz=https",
+                "public_url=https://a.example.org",
+                "pfade=lokal",
+                "smtp_server=m",
+                "smtp_verschluesselung=tls",
+                "smtp_benutzer=u",
+            ],
+            true,
+        )
+        .await;
+        assert!(err.contains("Angabe fehlt: --set smtp_passwort="), "{err}");
+        // Nichts gefunden und nichts gewählt: der Proxy hätte nichts zu tun
+        let err = run(&["pfade=lokal", "speicher_mb=1000"], true).await;
+        assert!(err.contains("kein Rechner mit Engine"), "{err}");
+        // Ohne agent.toml-Platz wird nie etwas geschrieben
+        assert!(!out.exists());
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[tokio::test]
+    async fn without_root_and_without_output_it_asks_before_continuing() {
+        let dir = workdir();
+        let env = test_env(&dir, NOTHING);
+        let a = args(&["fortfahren=n"], false, None);
+        let mut ask = piped(&a);
+        setup(&a, &mut ask, &env).await.unwrap();
+        assert!(ask.unused().is_empty());
+        // Als root ohne Paket ins aktuelle Verzeichnis; hier mit schreiben=n
+        let mut env = env;
+        env.root = true;
+        env.ollama_url = fake_machine().await;
+        let a = args(
+            &["schreiben=n", "llamacpp=n", "speicher_mb=1000"],
+            true,
+            None,
+        );
+        let mut ask = piped(&a);
+        setup(&a, &mut ask, &env).await.unwrap();
+        assert!(ask.unused().is_empty());
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[tokio::test]
+    async fn running_agent_without_token_needs_the_memory() {
+        let url = fake_machine().await;
+        let dir = workdir();
+        std::fs::remove_file(dir.join("agent.env")).unwrap();
+        let env = test_env(&dir, &url);
+        let out = dir.join("ohne-token");
+        let a = args(
+            &["pfade=lokal", "llamacpp=n", "speicher_mb=1000"],
+            true,
+            Some(&out),
+        );
+        setup(&a, &mut piped(&a), &env).await.unwrap();
+        let cfg = toml_of(&out.join("config.toml"));
+        let node = &cfg["nodes"].as_array().unwrap()[0];
+        assert!(node.get("agent").is_none());
+        assert_eq!(node["memory_total_mb"].as_integer(), Some(1000));
+        assert_eq!(node["ollama"]["url"].as_str(), Some(url.as_str()));
+        // Eine Engine, die gerade nicht läuft, kommt nur auf Wunsch hinein
+        let env = test_env(&dir, NOTHING);
+        let out = dir.join("ollama-aus");
+        let a = args(
+            &["pfade=lokal", "ollama=j", "speicher_mb=1000"],
+            true,
+            Some(&out),
+        );
+        setup(&a, &mut piped(&a), &env).await.unwrap();
+        let cfg = toml_of(&out.join("config.toml"));
+        assert_eq!(cfg["nodes"][0]["ollama"]["url"].as_str(), Some(NOTHING));
+        assert!(cfg["nodes"][0].get("llamacpp").is_none());
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[tokio::test]
+    async fn terminal_run_with_wrong_answers_hidden_token_and_another_machine() {
+        let url = fake_machine().await;
+        let dir = workdir();
+        let env = test_env(&dir, &url);
+        let out = dir.join("pty");
+        let a = args(&[], false, Some(&out));
+        let mut ask = scripted(
+            &a,
+            &[
+                "x",
+                "lokal", // Pfade
+                "9",
+                "homelab", // Einsatz
+                "ftp://x",
+                "", // public_url
+                "", // listen
+                "Kein Name!",
+                "admin", // erster Administrator
+                "fr",
+                "en", // Sprache
+                "vielleicht",
+                "j", // Metriken
+                "mein rechner",
+                "spark1", // Name
+                "",
+                "",  // Ollama und seine Adresse
+                "n", // llama-server
+                "",  // Agent
+                "abc",
+                "1000", // frei halten
+                "5",
+                "1", // Karten
+                "j", // weitere Rechner
+                "",  // Name gpu2
+                &url,
+                "",
+                "geheim-token", // Agent und Token, verdeckt
+                "j",
+                "", // Ollama dort
+                "", // keine weiteren Rechner
+                "", // schreiben
+            ],
+        );
+        setup(&a, &mut ask, &env).await.unwrap();
+        // Alle Antworten verbraucht
+        assert_eq!(
+            ask.text("x", "x", None, non_empty).unwrap_err().to_string(),
+            "Eingabe beendet"
+        );
+        let cfg = toml_of(&out.join("config.toml"));
+        assert_eq!(cfg["language"].as_str(), Some("en"));
+        assert_eq!(cfg["first_admin"].as_str(), Some("admin"));
+        assert!(cfg.get("metrics").is_some());
+        let nodes = cfg["nodes"].as_array().unwrap();
+        assert_eq!(nodes[0]["name"].as_str(), Some("spark1"));
+        assert_eq!(nodes[0]["memory_reserve_mb"].as_integer(), Some(1000));
+        assert_eq!(nodes[1]["name"].as_str(), Some("gpu2"));
+        assert_eq!(nodes[1]["agent"]["token"].as_str(), Some("geheim-token"));
+        assert!(read(&out.join("agent.toml")).contains("gpus = [1]"));
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[tokio::test]
+    async fn terminal_run_with_mail_test_that_fails_writes_nothing_when_declined() {
+        let url = fake_machine().await;
+        let dir = workdir();
+        let env = test_env(&dir, &url);
+        let out = dir.join("mail");
+        let a = args(&[], false, Some(&out));
+        let mut ask = scripted(
+            &a,
+            &[
+                "2", // Pfade: lokal
+                "2", // HTTPS mit Mail
+                "https://ai.example.org",
+                "",
+                "admin",
+                "",
+                "127.0.0.1", // SMTP-Server
+                "none",
+                "99999",
+                "1", // Port
+                "kein absender",
+                "Omega <ai@example.org>",
+                "", // Testmail senden
+                "",
+                "x@example.org", // an
+                "",              // Metriken
+                "",              // Name
+                "",
+                "",  // Ollama
+                "n", // llama-server
+                "n", // Agent
+                "viel",
+                "8000", // Speicher
+                "",     // frei halten
+                "",     // weitere Rechner
+                "n",    // schreiben
+            ],
+        );
+        setup(&a, &mut ask, &env).await.unwrap();
+        assert!(!out.exists());
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[tokio::test]
+    async fn terminal_run_with_directory_test_and_mail() {
+        let url = fake_machine().await;
+        let dir = workdir();
+        let env = test_env(&dir, &url);
+        let out = dir.join("ldap");
+        let a = args(&[], false, Some(&out));
+        let mut ask = scripted(
+            &a,
+            &[
+                "lokal",
+                "ldap",
+                "http://localhost:8000",
+                "",
+                "anna",
+                "",
+                "127.0.0.1", // LDAP-Server
+                "none",
+                "1",
+                "",
+                "dc=test", // Basis-DN fehlt erst
+                "(uid=x)",
+                "",  // Filter ohne {username}, dann der Vorschlag
+                "",  // anonym
+                "",  // Verbindung testen: nicht erreichbar
+                "j", // Mail
+                "127.0.0.1",
+                "4", // keine Verschlüsselung
+                "",
+                "ai@example.org",
+                "n", // keine Testmail
+                "",  // Metriken
+                "",  // Name
+                "",
+                "",     // Ollama
+                "n",    // llama-server
+                "n",    // Agent
+                "8000", // Speicher
+                "",     // frei halten
+                "",     // weitere Rechner
+                "j",    // schreiben
+            ],
+        );
+        setup(&a, &mut ask, &env).await.unwrap();
+        let cfg = toml_of(&out.join("config.toml"));
+        let ldap = &cfg["ldap"];
+        assert_eq!(ldap["encryption"].as_str(), Some("none"));
+        assert_eq!(ldap["port"].as_integer(), Some(1));
+        assert_eq!(ldap["base_dn"].as_str(), Some("dc=test"));
+        assert_eq!(ldap["user_filter"].as_str(), Some("(uid={username})"));
+        assert!(ldap.get("bind_dn").is_none());
+        let mail = &cfg["mail"];
+        assert_eq!(mail["encryption"].as_str(), Some("none"));
+        assert!(mail.get("username").is_none() && mail.get("smtp_port").is_none());
+        assert_eq!(mail["from"].as_str(), Some("ai@example.org"));
+        assert_eq!(
+            cfg["auth"]["methods"],
+            toml::Value::Array(vec!["passkey".into(), "totp".into(), "magic_link".into()])
+        );
+        assert_eq!(cfg["nodes"][0]["memory_total_mb"].as_integer(), Some(8000));
+        assert_eq!(files(&out), vec!["config.toml"]);
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[tokio::test]
+    async fn input_ending_early_aborts_the_setup() {
+        let dir = workdir();
+        let env = test_env(&dir, NOTHING);
+        let out = dir.join("eof");
+        let a = args(&[], false, Some(&out));
+        let mut ask = scripted(&a, &["lokal", "1"]);
+        let err = setup(&a, &mut ask, &env).await.unwrap_err();
+        assert_eq!(err.to_string(), "Eingabe beendet");
+        assert!(!out.exists());
+        let _ = std::fs::remove_dir_all(&dir);
     }
 }

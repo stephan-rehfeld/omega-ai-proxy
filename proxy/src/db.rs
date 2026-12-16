@@ -395,6 +395,20 @@ impl Db {
                  marked_at INTEGER NOT NULL,
                  marked_by TEXT NOT NULL
              );
+             -- Was ein Modell (engine/modell) versteht und erzeugt, siehe modalities.rs: erkannt
+             -- (detected_*, detected_at NULL = noch nicht) und von Hand (input/output, NULL =
+             -- die Erkennung gilt), je als Liste mit Kommas; dazu der Einsatzzweck
+             CREATE TABLE IF NOT EXISTS model_info (
+                 model TEXT PRIMARY KEY,
+                 detected_in TEXT,
+                 detected_out TEXT,
+                 detected_via TEXT,
+                 detected_raw TEXT,
+                 detected_at INTEGER,
+                 input TEXT,
+                 output TEXT,
+                 purpose TEXT NOT NULL DEFAULT ''
+             );
              CREATE TABLE IF NOT EXISTS audit_log (
                  id INTEGER PRIMARY KEY,
                  ts INTEGER NOT NULL,
@@ -489,8 +503,8 @@ impl Db {
         let prefix = key[..14].to_string();
         let conn = self.conn();
         // Prüfung und Schreiben in derselben Acquisition: remove_quota könnte das Kontingent
-        // sonst zwischen Prüfung und Einfügen löschen. Auf die Fremdschlüssel ist kein Verlass,
-        // SQLite prüft sie nur mit PRAGMA foreign_keys, und das ist aus.
+        // sonst zwischen Prüfung und Einfügen löschen. Die Fremdschlüssel prüft das mitgelieferte
+        // SQLite zwar auch (SQLITE_DEFAULT_FOREIGN_KEYS), aber nur mit einer Meldung ohne Namen.
         if let Some(id) = quota_id {
             match Self::quota_kind(&conn, id)? {
                 None => bail!(crate::tr!("err.no_quota", id = id)),
@@ -1483,11 +1497,38 @@ impl Db {
 
     /// Die letzten Einträge des Audit-Logs, neueste zuerst
     pub fn audit_log(&self, limit: u32) -> Result<Vec<(i64, String, String, String)>> {
+        self.audit_page("", &[], limit, 0)
+    }
+
+    /// Eine Seite des Audit-Logs, neueste zuerst. `search` findet Text in Wer, Vorgang und
+    /// Details (ohne Rücksicht auf Groß- und Kleinschreibung bei ASCII); `codes` sind dazu
+    /// Vorgänge oder Akteure, deren übersetzte Beschriftung in der Oberfläche passt. Ohne
+    /// `search` gilt kein Filter.
+    pub fn audit_page(
+        &self,
+        search: &str,
+        codes: &[String],
+        limit: u32,
+        offset: u32,
+    ) -> Result<Vec<(i64, String, String, String)>> {
+        let pattern = format!(
+            "%{}%",
+            search
+                .replace('\\', "\\\\")
+                .replace('%', "\\%")
+                .replace('_', "\\_")
+        );
+        let codes = format!(",{},", codes.join(","));
         let conn = self.read();
-        let mut stmt = conn
-            .prepare("SELECT ts, actor, action, detail FROM audit_log ORDER BY id DESC LIMIT ?1")?;
+        let mut stmt = conn.prepare(
+            "SELECT ts, actor, action, detail FROM audit_log
+             WHERE ?1 = '' OR actor LIKE ?2 ESCAPE '\\' OR action LIKE ?2 ESCAPE '\\'
+                OR detail LIKE ?2 ESCAPE '\\'
+                OR instr(?3, ',' || action || ',') > 0 OR instr(?3, ',' || actor || ',') > 0
+             ORDER BY id DESC LIMIT ?4 OFFSET ?5",
+        )?;
         let rows = stmt
-            .query_map(params![limit], |r| {
+            .query_map(params![search, pattern, codes, limit, offset], |r| {
                 Ok((r.get(0)?, r.get(1)?, r.get(2)?, r.get(3)?))
             })?
             .collect::<Result<_, _>>()?;
@@ -2081,6 +2122,280 @@ mod tests {
             "Leseverbindungen schreiben nicht"
         );
         drop((a, b, writer));
+        let _ = std::fs::remove_dir_all(dir);
+    }
+
+    fn plain_quota(name: &str, uncensored: bool) -> Quota {
+        Quota {
+            id: 0,
+            name: name.into(),
+            time: TimeSpec::default(),
+            models: None,
+            tokens: Limits::default(),
+            requests: Limits::default(),
+            note: String::new(),
+            owner_id: None,
+            group_id: None,
+            user_id: None,
+            shared: false,
+            uncensored,
+            purpose: None,
+        }
+    }
+
+    fn err_text<T: std::fmt::Debug>(r: Result<T>) -> String {
+        r.unwrap_err().to_string()
+    }
+
+    #[test]
+    fn keys_only_go_to_matching_quotas() {
+        let db = Db::open(":memory:").unwrap();
+        let normal = db
+            .create_quota("system", &plain_quota("normal", false))
+            .unwrap();
+        let unc = db
+            .create_quota("system", &plain_quota("frei", true))
+            .unwrap();
+        // Super-Keys haben weder Kontingent noch sind sie uncensored
+        assert!(
+            err_text(db.create_key("system", "s", true, Some(normal), None)).contains("Super-Keys")
+        );
+        assert!(
+            err_text(db.insert_key("system", "s", true, None, None, Some((None, "n"))))
+                .contains("ohnehin")
+        );
+        assert!(err_text(db.create_key("system", "k", false, Some(999), None)).contains("999"));
+        assert!(
+            err_text(db.create_key("system", "k", false, Some(unc), None))
+                .contains("uncensored Key anlegen")
+        );
+        assert!(
+            err_text(db.create_uncensored_key("system", "u", Some(normal), None, None, ""))
+                .contains("uncensored Kontingent")
+        );
+        assert!(db.list_keys().unwrap().is_empty(), "nichts angelegt");
+        let (u, _) = db
+            .create_uncensored_key("system", "u", Some(unc), None, Some("Pentest"), "")
+            .unwrap();
+        let key = db.key(u).unwrap().unwrap();
+        assert!(key.uncensored && key.quota_id == Some(unc));
+    }
+
+    #[test]
+    fn reassigning_keys_checks_quota_and_key() {
+        let db = Db::open(":memory:").unwrap();
+        let normal = db
+            .create_quota("system", &plain_quota("normal", false))
+            .unwrap();
+        let unc = db
+            .create_quota("system", &plain_quota("frei", true))
+            .unwrap();
+        let (key, _) = db.create_key("system", "k", false, None, None).unwrap();
+        let (sup, _) = db.create_key("system", "s", true, None, None).unwrap();
+        assert!(err_text(db.set_key_quota("system", key, Some(999))).contains("999"));
+        assert!(err_text(db.set_key_quota("system", key, Some(unc))).contains("normaler Key"));
+        // Super-Keys und unbekannte Keys bekommen kein Kontingent
+        assert!(err_text(db.set_key_quota("system", sup, Some(normal))).contains("Super-Key"));
+        assert!(err_text(db.set_key_quota("system", 999, None)).contains("999"));
+        assert_eq!(db.key(sup).unwrap().unwrap().quota_id, None);
+        db.set_key_quota("system", key, Some(normal)).unwrap();
+        assert_eq!(db.key(key).unwrap().unwrap().quota_id, Some(normal));
+    }
+
+    #[test]
+    fn removing_an_unknown_quota_fails() {
+        let db = Db::open(":memory:").unwrap();
+        assert!(err_text(db.remove_quota("system", 42)).contains("42"));
+        let id = db.create_quota("system", &plain_quota("q", false)).unwrap();
+        db.remove_quota("system", id).unwrap();
+        assert!(db.quota(id).unwrap().is_none());
+    }
+
+    #[test]
+    fn repeated_changes_are_audited_once() {
+        let db = Db::open(":memory:").unwrap();
+        let actions = |db: &Db| -> Vec<String> {
+            db.audit_log(100)
+                .unwrap()
+                .into_iter()
+                .map(|e| e.2)
+                .collect()
+        };
+        let (key, _) = db.create_key("system", "k", false, None, None).unwrap();
+        assert!(db.revoke_key("admin", key).unwrap());
+        assert!(!db.revoke_key("admin", key).unwrap(), "schon widerrufen");
+        assert!(!db.remove_schedule("admin", 77).unwrap());
+        assert!(!db.pool_in("admin", "gpu1").unwrap(), "war nicht draußen");
+        // Ohne Grund steht nur der Rechner im Audit-Log
+        db.pool_out("admin", "gpu1", "").unwrap();
+        let (_, _, action, detail) = db.audit_log(1).unwrap().remove(0);
+        assert_eq!(
+            (action.as_str(), detail.as_str()),
+            ("node.out", "gpu1 aus dem Pool genommen")
+        );
+        assert_eq!(db.pool_out_list().unwrap()[0].reason, "");
+        assert!(db.pool_in("admin", "gpu1").unwrap());
+        assert_eq!(
+            actions(&db),
+            ["node.in", "node.out", "key.revoke", "key.create"]
+        );
+    }
+
+    #[test]
+    fn audit_log_in_pages_with_search() {
+        let db = Db::open(":memory:").unwrap();
+        for i in 0..5 {
+            db.audit("anna", "key.create", &format!("Key k{i}"))
+                .unwrap();
+        }
+        db.audit("system", "node.out", "100% belegt").unwrap();
+        db.audit("bert_x", "login", "ok").unwrap();
+        let details = |search: &str, codes: &[&str], limit, offset| -> Vec<String> {
+            let codes: Vec<String> = codes.iter().map(|c| c.to_string()).collect();
+            db.audit_page(search, &codes, limit, offset)
+                .unwrap()
+                .into_iter()
+                .map(|e| e.3)
+                .collect()
+        };
+        // Seiten, neueste zuerst; hinter dem Ende kommt nichts
+        assert_eq!(details("", &[], 2, 0), ["ok", "100% belegt"]);
+        assert_eq!(details("", &[], 2, 2), ["Key k4", "Key k3"]);
+        assert_eq!(details("", &[], 2, 6), ["Key k0"]);
+        assert!(details("", &[], 2, 7).is_empty());
+        // Suche in Wer, Vorgang und Details, ohne Groß- und Kleinschreibung
+        assert_eq!(details("ANNA", &[], 10, 0).len(), 5);
+        assert_eq!(details("node.", &[], 10, 0), ["100% belegt"]);
+        assert_eq!(details("k2", &[], 10, 0), ["Key k2"]);
+        assert_eq!(details("key k", &[], 2, 2), ["Key k2", "Key k1"]);
+        // % und _ sind gewöhnliche Zeichen
+        assert_eq!(details("0%", &[], 10, 0), ["100% belegt"]);
+        assert_eq!(details("t_x", &[], 10, 0), ["ok"]);
+        assert_eq!(details("_", &[], 10, 0), ["ok"]);
+        // Vorgänge und Akteure, deren Beschriftung passt; ohne Suchtext gilt kein Filter
+        assert_eq!(details("Anmeldung", &["login"], 10, 0), ["ok"]);
+        assert_eq!(details("System", &["system"], 10, 0), ["100% belegt"]);
+        assert_eq!(details("", &["login"], 10, 0).len(), 7);
+        assert_eq!(db.audit_log(3).unwrap().len(), 3);
+    }
+
+    #[test]
+    fn legacy_and_unknown_schedule_rows() {
+        let db = Db::open(":memory:").unwrap();
+        // Exklusive Einträge waren früher eine Liste von Keys
+        db.conn()
+            .execute(
+                "INSERT INTO schedule (kind, subjects, note, created_at) VALUES ('exklusiv', '[3, 4]', '', 0)",
+                [],
+            )
+            .unwrap();
+        let entries = db.list_schedule().unwrap();
+        match &entries[0].kind {
+            Kind::Exclusive {
+                keys,
+                users,
+                groups,
+            } => {
+                assert_eq!(keys, &[3, 4]);
+                assert!(users.is_empty() && groups.is_empty());
+            }
+            other => panic!("{other:?}"),
+        }
+        db.conn()
+            .execute(
+                "INSERT INTO schedule (kind, note, created_at) VALUES ('urlaub', '', 0)",
+                [],
+            )
+            .unwrap();
+        assert!(err_text(db.list_schedule()).contains("unbekannte Art urlaub"));
+    }
+
+    #[test]
+    fn old_databases_are_migrated() {
+        let dir = std::env::temp_dir().join(format!("omega-db-{}", rand::random::<u64>()));
+        std::fs::create_dir_all(&dir).unwrap();
+        let path = dir.join("alt.db");
+        // Stand vor Zeitplan mit Wiederholung, Gruppenkontingenten und gemeinsamen Pins
+        Connection::open(&path)
+            .unwrap()
+            .execute_batch(
+                "CREATE TABLE schedule (
+                     id INTEGER PRIMARY KEY, kind TEXT NOT NULL, node TEXT, engine TEXT, model TEXT,
+                     subjects TEXT, valid_from INTEGER, valid_until INTEGER, days TEXT,
+                     time_start TEXT, time_end TEXT, note TEXT NOT NULL, created_at INTEGER NOT NULL
+                 );
+                 CREATE TABLE quotas (
+                     id INTEGER PRIMARY KEY, name TEXT NOT NULL UNIQUE, valid_from INTEGER,
+                     valid_until INTEGER, days TEXT, time_start TEXT, time_end TEXT, models TEXT,
+                     tokens_hour INTEGER, tokens_day INTEGER, tokens_week INTEGER,
+                     tokens_month INTEGER, tokens_total INTEGER, requests_hour INTEGER,
+                     requests_day INTEGER, requests_week INTEGER, requests_month INTEGER,
+                     requests_total INTEGER, note TEXT NOT NULL, created_at INTEGER NOT NULL
+                 );
+                 CREATE TABLE usage_counters (
+                     scope TEXT NOT NULL, scope_id INTEGER NOT NULL, period TEXT NOT NULL,
+                     requests INTEGER NOT NULL DEFAULT 0, prompt_tokens INTEGER NOT NULL DEFAULT 0,
+                     completion_tokens INTEGER NOT NULL DEFAULT 0,
+                     PRIMARY KEY (scope, scope_id, period)
+                 );
+                 CREATE TABLE pins (
+                     id INTEGER PRIMARY KEY, node TEXT, engine TEXT, model TEXT,
+                     valid_from INTEGER, valid_until INTEGER, days TEXT, time_start TEXT,
+                     time_end TEXT, note TEXT NOT NULL, created_at INTEGER NOT NULL
+                 );
+                 INSERT INTO quotas (name, requests_day, note, created_at)
+                 VALUES ('Praktikum', 100, '', 1);
+                 INSERT INTO usage_counters VALUES ('quota', 1, 'month:2026-11', 5, 100, 10);
+                 INSERT INTO pins (node, engine, model, days, time_start, time_end, note, created_at)
+                 VALUES ('spark1', 'ollama', 'qwen3:0.6b', 'mo-fr', '08:00', '18:00', 'Vorlesung', 1);",
+            )
+            .unwrap();
+        let path = path.to_str().unwrap();
+        let check = |db: &Db| {
+            let entries = db.list_schedule().unwrap();
+            assert_eq!(entries.len(), 1);
+            let e = &entries[0];
+            match &e.kind {
+                Kind::Pin {
+                    node,
+                    engine,
+                    model,
+                } => {
+                    assert_eq!(
+                        (node.as_str(), engine.as_str(), model.as_str()),
+                        ("spark1", "ollama", "qwen3:0.6b")
+                    )
+                }
+                other => panic!("{other:?}"),
+            }
+            assert_eq!(e.note, "Vorlesung");
+            assert_eq!(e.created_by, None);
+            assert_eq!(e.time.weekly.as_ref().unwrap().every, 1);
+            let q = db.quota(1).unwrap().unwrap();
+            assert_eq!(q.name, "Praktikum");
+            assert!(!q.shared && !q.uncensored && q.owner_id.is_none());
+            let counters: Vec<(i64, i64, i64)> = db
+                .conn()
+                .prepare("SELECT user_id, requests, prompt_tokens FROM usage_counters")
+                .unwrap()
+                .query_map([], |r| Ok((r.get(0)?, r.get(1)?, r.get(2)?)))
+                .unwrap()
+                .collect::<Result<_, _>>()
+                .unwrap();
+            assert_eq!(counters, [(0, 5, 100)], "Zähler bleiben, unter Benutzer 0");
+            let pins: bool = db
+                .conn()
+                .query_row(
+                    "SELECT count(*) > 0 FROM sqlite_master WHERE name = 'pins'",
+                    [],
+                    |r| r.get(0),
+                )
+                .unwrap();
+            assert!(!pins, "Pins liegen jetzt im Zeitplan");
+        };
+        check(&Db::open(path).unwrap());
+        // Ein zweiter Start ändert nichts mehr
+        check(&Db::open(path).unwrap());
         let _ = std::fs::remove_dir_all(dir);
     }
 }

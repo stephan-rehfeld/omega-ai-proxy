@@ -5,6 +5,7 @@ mod help;
 mod init;
 mod lang;
 mod memory;
+mod model;
 mod vllm;
 
 use std::{path::PathBuf, sync::Arc};
@@ -292,10 +293,90 @@ async fn stop(State(st): State<AppState>, Json(body): Json<NameBody>) -> Respons
     }
 }
 
+/// Fängt in Tests die Logs ab, um zu prüfen, was der Betreiber zu sehen bekommt
+#[cfg(test)]
+mod test_log {
+    use std::sync::{Arc, Mutex};
+
+    /// Die abgefangenen Logs; solange der Wert lebt, gehen die Logs des Threads hierher
+    pub struct Logs {
+        buf: Arc<Mutex<Vec<u8>>>,
+        _guard: tracing::subscriber::DefaultGuard,
+    }
+
+    impl Logs {
+        pub fn text(&self) -> String {
+            String::from_utf8_lossy(&self.buf.lock().unwrap()).into_owned()
+        }
+    }
+
+    struct Writer(Arc<Mutex<Vec<u8>>>);
+
+    impl std::io::Write for Writer {
+        fn write(&mut self, data: &[u8]) -> std::io::Result<usize> {
+            self.0.lock().unwrap().extend_from_slice(data);
+            Ok(data.len())
+        }
+
+        fn flush(&mut self) -> std::io::Result<()> {
+            Ok(())
+        }
+    }
+
+    /// Alle Logs bis Debug, nur auf diesem Thread. Mit `#[tokio::test]` (ein Thread) gehören
+    /// auch die Tasks dazu, die der Test startet.
+    pub fn capture() -> Logs {
+        // Gibt es nur einen Subscriber, fragt tracing beim ersten Treffer einer Log-Stelle nur
+        // den des Threads, auf dem das geschieht; ein paralleler Test ohne Subscriber schaltete
+        // die Stelle dann für alle ab. Ein zweiter, dauerhafter verhindert das.
+        static SECOND: std::sync::OnceLock<tracing::Dispatch> = std::sync::OnceLock::new();
+        SECOND.get_or_init(|| tracing::Dispatch::new(tracing::subscriber::NoSubscriber::default()));
+        let buf = Arc::new(Mutex::new(Vec::new()));
+        let writer = buf.clone();
+        let subscriber = tracing_subscriber::fmt()
+            .with_max_level(tracing::Level::DEBUG)
+            .with_ansi(false)
+            .with_writer(move || Writer(writer.clone()))
+            .finish();
+        Logs {
+            buf,
+            _guard: tracing::subscriber::set_default(subscriber),
+        }
+    }
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
     use serde_json::Value;
+
+    async fn body(resp: Response) -> (StatusCode, Value) {
+        let status = resp.status();
+        let bytes = axum::body::to_bytes(resp.into_body(), usize::MAX)
+            .await
+            .unwrap();
+        (status, serde_json::from_slice(&bytes).unwrap())
+    }
+
+    #[tokio::test]
+    async fn manager_errors_become_status_codes() {
+        let conflict = manager_error(vllm::Error::Conflict("Port 1 belegt".into()));
+        assert_eq!(
+            body(conflict).await,
+            (StatusCode::CONFLICT, json!({ "error": "Port 1 belegt" }))
+        );
+        // Bei internen Fehlern steht die ganze Kette in der Meldung
+        let internal = manager_error(vllm::Error::Internal(
+            anyhow::anyhow!("Zugriff verweigert").context("Log öffnen"),
+        ));
+        assert_eq!(
+            body(internal).await,
+            (
+                StatusCode::INTERNAL_SERVER_ERROR,
+                json!({ "error": "Log öffnen: Zugriff verweigert" })
+            )
+        );
+    }
 
     #[test]
     fn example_configs_load_also_with_the_options_turned_on() {
@@ -403,5 +484,16 @@ mod tests {
             .await
             .unwrap();
         assert_eq!(resp.status(), StatusCode::NOT_FOUND);
+        // Ebenso nur konfigurierte stoppen
+        let resp = http
+            .post(format!("{url}/v1/vllm/stop"))
+            .bearer_auth("geheim")
+            .json(&json!({ "name": "sshd" }))
+            .send()
+            .await
+            .unwrap();
+        assert_eq!(resp.status(), StatusCode::NOT_FOUND);
+        let error: Value = resp.json().await.unwrap();
+        assert!(error["error"].as_str().unwrap().contains("sshd"), "{error}");
     }
 }

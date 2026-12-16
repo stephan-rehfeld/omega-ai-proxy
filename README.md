@@ -28,6 +28,9 @@ und Antworten speichert er nicht.
   mit einem Key. Die Ollama-API und die Endpunkte der einzelnen Engines bleiben daneben erhalten.
 - **Fertige Konfigurationen** für Open WebUI, Continue, Aider, opencode, LibreChat, Python und
   curl: Anwendung und Modell wählen, Datei herunterladen.
+- **Welches Modell wofür:** Zu jedem Modell steht, was es versteht (Text, Bild, Video, Audio),
+  was es erzeugt (Text, Embedding …) und wofür es gedacht ist; die Engines melden das selbst,
+  Administratoren ergänzen es im Modellkatalog.
 - **Eigene API-Keys** anlegen, den eigenen Verbrauch sehen, bei Bedarf die nächsten Anfragen
   eines Keys zum Debuggen verschlüsselt aufzeichnen.
 

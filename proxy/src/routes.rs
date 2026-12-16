@@ -1516,4 +1516,971 @@ mod tests {
         );
         assert_eq!(v["stream_options"]["include_usage"], json!(true));
     }
+
+    // Die Schutzregeln beim Weiterleiten, mit dem ganzen Router und der Engine-Attrappe: Status
+    // und was die Engine erreicht (oder eben nicht)
+
+    use std::sync::atomic::{AtomicBool, Ordering};
+
+    use crate::{
+        accounts::Role,
+        i18n::Lang,
+        quota::Limits,
+        schedule::TimeSpec,
+        testkit::{FakeEngine, Seen, TestProxy, config_with},
+    };
+
+    /// Meldung in der Sprache der Installation (die Test-Keys haben keine eigene)
+    fn text(key: &str) -> String {
+        Lang::install().tr(key, &[])
+    }
+
+    fn text_with(key: &str, name: &str, value: &str) -> String {
+        Lang::install().tr(key, &[(name, &value as &dyn std::fmt::Display)])
+    }
+
+    /// Fehlermeldung im Format der Ollama- oder der OpenAI-API
+    fn message(body: &Value) -> &str {
+        body["error"]["message"]
+            .as_str()
+            .or(body["error"].as_str())
+            .unwrap_or_else(|| panic!("keine Fehlermeldung: {body}"))
+    }
+
+    fn parse(body: &str) -> Value {
+        serde_json::from_str(body).unwrap_or_else(|_| Value::String(body.to_string()))
+    }
+
+    /// POST-Anfragen an diesen Pfad; der Abgleich des Schedulers fragt nur mit GET
+    fn posted(p: &TestProxy, path: &str) -> usize {
+        p.engine
+            .seen(path)
+            .iter()
+            .filter(|s| s.method == "POST")
+            .count()
+    }
+
+    /// Anfragen mit Prompt; das Laden durch den Scheduler schickt keinen
+    fn prompted(p: &TestProxy, path: &str) -> Vec<Seen> {
+        p.engine
+            .seen(path)
+            .into_iter()
+            .filter(|s| s.body.get("prompt").is_some() || s.body.get("messages").is_some())
+            .collect()
+    }
+
+    fn plain_quota(models: Option<&[&str]>, requests_per_day: Option<u64>) -> Quota {
+        Quota {
+            id: 0,
+            name: "Kurs".into(),
+            time: TimeSpec::default(),
+            models: models.map(|m| m.iter().map(|s| s.to_string()).collect()),
+            tokens: Limits::default(),
+            requests: Limits {
+                day: requests_per_day,
+                ..Limits::default()
+            },
+            note: String::new(),
+            owner_id: None,
+            group_id: None,
+            user_id: None,
+            shared: false,
+            uncensored: false,
+            purpose: None,
+        }
+    }
+
+    /// Key eines Benutzers an einem Kontingent
+    fn quota_key(p: &TestProxy, quota: &Quota) -> String {
+        let id = p.db().create_quota("system", quota).unwrap();
+        let user = p.user("student", Role::User);
+        p.db()
+            .create_key("system", "kurs", false, Some(id), Some(user.id))
+            .unwrap()
+            .1
+    }
+
+    /// Adresse, an der nichts lauscht
+    async fn closed_port() -> String {
+        let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let url = format!("http://{}", listener.local_addr().unwrap());
+        drop(listener);
+        url
+    }
+
+    /// Ollama mit eigener Modellliste, das sich abschalten lässt: dann antwortet es mit 500 und
+    /// Text statt JSON
+    struct ListEngine {
+        url: String,
+        down: Arc<AtomicBool>,
+    }
+
+    impl ListEngine {
+        async fn start(models: &'static [&'static str]) -> Self {
+            let down = Arc::new(AtomicBool::new(false));
+            let flag = down.clone();
+            let app = Router::new().fallback(any(move |uri: Uri| {
+                let flag = flag.clone();
+                async move {
+                    if flag.load(Ordering::SeqCst) {
+                        return (StatusCode::INTERNAL_SERVER_ERROR, "kaputt").into_response();
+                    }
+                    match uri.path() {
+                        "/api/tags" => Json(json!({ "models": models.iter()
+                            .map(|m| json!({ "name": m, "model": m, "size": 300u64 << 20 }))
+                            .collect::<Vec<_>>() }))
+                        .into_response(),
+                        "/api/ps" => Json(json!({ "models": [] })).into_response(),
+                        _ => StatusCode::NOT_FOUND.into_response(),
+                    }
+                }
+            }));
+            let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+            let url = format!("http://{}", listener.local_addr().unwrap());
+            tokio::spawn(async move { axum::serve(listener, app).await.unwrap() });
+            Self { url, down }
+        }
+    }
+
+    fn names(list: &Value, field: &str, name: &str) -> Vec<String> {
+        let mut v: Vec<String> = list[field]
+            .as_array()
+            .unwrap_or_else(|| panic!("keine Liste: {list}"))
+            .iter()
+            .map(|m| m[name].as_str().unwrap().to_string())
+            .collect();
+        v.sort();
+        v
+    }
+
+    #[tokio::test]
+    async fn ollama_model_management_is_forbidden() {
+        let p = TestProxy::start("").await;
+        let key = p.key("admin", true);
+        for path in [
+            "/ollama/api/pull",
+            "/ollama/api/push",
+            "/ollama/api/delete",
+            "/ollama/api/copy",
+            "/ollama/api/create",
+            "/ollama/api/blobs/sha256:00",
+            // auch an der Wurzel, ohne /ollama
+            "/api/pull",
+            "/api/delete",
+        ] {
+            let (status, _, body) = p
+                .call(
+                    "POST",
+                    path,
+                    Some(&key),
+                    Some(json!({ "model": "smollm2:135m" })),
+                )
+                .await;
+            assert_eq!(status, StatusCode::FORBIDDEN, "{path}: {body}");
+            assert_eq!(message(&body), text("deny.models_admin"), "{path}");
+        }
+        for path in [
+            "/api/pull",
+            "/api/push",
+            "/api/delete",
+            "/api/copy",
+            "/api/create",
+            "/api/blobs/sha256:00",
+        ] {
+            assert!(p.engine.seen(path).is_empty(), "{path} darf nicht ankommen");
+        }
+        assert!(p.engine.loaded().is_empty(), "nichts geladen");
+    }
+
+    #[tokio::test]
+    async fn ollama_endpoints_outside_the_allow_list_are_forbidden() {
+        let p = TestProxy::start("").await;
+        let key = p.key("admin", true);
+        let (status, _, body) = p
+            .call("POST", "/ollama/api/signout", Some(&key), Some(json!({})))
+            .await;
+        assert_eq!(status, StatusCode::FORBIDDEN);
+        assert_eq!(
+            message(&body),
+            text_with("deny.ollama_endpoint", "path", "/api/signout")
+        );
+        // Auch GET, auch an der Wurzel; Konto, Websuche und Metadaten nur über /api/show
+        for path in [
+            "/api/me",
+            "/api/experimental/web_search",
+            "/api/show/smollm2:135m",
+            "/ollama/api/status",
+            "/v1/models/",
+        ] {
+            let (status, _, body) = p.call("GET", path, Some(&key), None).await;
+            assert_eq!(status, StatusCode::FORBIDDEN, "{path}: {body}");
+        }
+        // Kodiert: Ollama dekodiert vor dem Routen, %61pi wäre dort /api
+        for path in [
+            "/ollama/%61pi/pull",
+            "/%61pi/delete",
+            "/ollama/api%2fpull",
+            "/ollama/%61pi/chat",
+        ] {
+            let (status, body) = p
+                .raw("POST", path, &key, r#"{"model":"smollm2:135m"}"#)
+                .await;
+            assert_eq!(status, 403, "{path}: {body}");
+        }
+        for path in [
+            "/api/signout",
+            "/api/me",
+            "/api/pull",
+            "/api/delete",
+            "/api/chat",
+        ] {
+            assert!(p.engine.seen(path).is_empty(), "{path} darf nicht ankommen");
+        }
+        assert!(p.engine.loaded().is_empty());
+    }
+
+    #[tokio::test]
+    async fn paths_that_change_when_normalised_are_rejected() {
+        let p = TestProxy::start("").await;
+        let key = p.key("admin", true);
+        for path in [
+            "/ollama/api/../api/pull",
+            "/ollama/api/%2e%2e/api/pull",
+            "/ollama/api/%2E%2E/api/delete",
+            "/ollama//api/tags",
+            "/ollama/api\\tags",
+            "/foo/../api/pull",
+            "/ollama/api/./tags",
+            "/llamacpp/v1/../models/load",
+            "/llamacpp/x/%2e%2e/slots",
+            "/vllm/v1/../sleep",
+            "/vllm/x/%2e%2e/collective_rpc",
+            "/ollama/api/chat%00",
+        ] {
+            let (status, body) = p
+                .raw("POST", path, &key, r#"{"model":"smollm2:135m"}"#)
+                .await;
+            assert_eq!(status, 400, "{path}: {body}");
+        }
+        // Noch vor der Key-Prüfung
+        let (status, body) = p.raw("GET", "/ollama/api/../api/tags", "falsch", "").await;
+        assert_eq!(status, 400, "{body}");
+        assert_eq!(message(&parse(&body)), text("deny.bad_path"));
+        for path in [
+            "/api/pull",
+            "/api/delete",
+            "/models/load",
+            "/slots",
+            "/sleep",
+            "/collective_rpc",
+            "/api/chat",
+        ] {
+            assert!(p.engine.seen(path).is_empty(), "{path} darf nicht ankommen");
+        }
+        // /api/tags fragt nur der Abgleich beim Start ab
+        assert_eq!(posted(&p, "/api/tags"), 0);
+        assert!(p.engine.seen("/api/tags").len() <= 1);
+    }
+
+    #[tokio::test]
+    async fn path_that_the_engine_client_would_rewrite_is_not_forwarded() {
+        // Der url-Krate kodiert manche Zeichen beim Senden; dann sähe die Engine einen anderen
+        // Pfad als die Blockliste. Die letzte Prüfung vor dem Senden fängt das ab.
+        let p = TestProxy::start("").await;
+        let key = p.key("admin", true);
+        for path in ["/llamacpp/props\"{x}\"", "/llamacpp/a{b}"] {
+            let (status, body) = p.raw("GET", path, &key, "").await;
+            assert_eq!(status, 400, "{path}: {body}");
+            assert_eq!(message(&parse(&body)), text("deny.bad_path"), "{path}");
+        }
+    }
+
+    #[tokio::test]
+    async fn llamacpp_load_slot_and_lora_endpoints_are_forbidden() {
+        let p = TestProxy::start("").await;
+        let key = p.key("admin", true);
+        for path in [
+            "/llamacpp/models/load",
+            "/llamacpp/models/unload",
+            "/llamacpp/slots",
+            "/llamacpp/slots/0?action=save",
+            "/llamacpp/lora",
+            "/llamacpp/save",
+            "/llamacpp/load",
+            "/llamacpp/%73lots",
+            "/llamacpp/models%2Fload",
+            // Einstellungen und LoRA-Skalen für alle ändern
+            "/llamacpp/props",
+            "/llamacpp/%70rops",
+            "/llamacpp/lora-adapters",
+        ] {
+            let (status, body) = p
+                .raw("POST", path, &key, r#"{"model":"smollm2-135m"}"#)
+                .await;
+            assert_eq!(status, 403, "{path}: {body}");
+            assert_eq!(message(&parse(&body)), text("deny.load_managed"), "{path}");
+        }
+        // Gesperrt ist es auch lesend
+        let (status, _, _) = p.call("GET", "/llamacpp/slots", Some(&key), None).await;
+        assert_eq!(status, StatusCode::FORBIDDEN);
+        for path in [
+            "/models/load",
+            "/models/unload",
+            "/slots",
+            "/lora",
+            "/props",
+            "/lora-adapters",
+        ] {
+            assert_eq!(posted(&p, path), 0, "{path} darf nicht ankommen");
+        }
+        assert!(p.engine.seen("/slots").is_empty());
+        assert!(p.engine.loaded().is_empty(), "nichts geladen");
+
+        // Lesen bleibt erlaubt und geht an die Engine (GET /props fragt auch der Abgleich)
+        let props = p.engine.seen("/props").len();
+        let (status, _, body) = p.call("GET", "/llamacpp/props", Some(&key), None).await;
+        assert_eq!(status, StatusCode::OK, "{body}");
+        assert_eq!(body["role"], "router");
+        p.call("GET", "/llamacpp/lora-adapters", Some(&key), None)
+            .await;
+        assert_eq!(p.engine.seen("/props").len(), props + 1);
+        assert_eq!(p.engine.seen("/lora-adapters").len(), 1);
+    }
+
+    #[tokio::test]
+    async fn vllm_developer_endpoints_and_requests_without_model() {
+        // vLLM ohne Agent: was der Proxy selbst entscheidet, braucht keine Instanz
+        let p = TestProxy::start("").await;
+        let key = p.key("admin", true);
+        for path in [
+            "/vllm/sleep",
+            "/vllm/collective_rpc",
+            "/vllm/v1/load_lora_adapter",
+            "/vllm/%73leep",
+            "/vllm/v1%2fload_lora_adapter",
+            "/vllm/pause",
+        ] {
+            let (status, body) = p
+                .raw("POST", path, &key, r#"{"model":"qwen2.5-0.5b"}"#)
+                .await;
+            assert_eq!(status, 403, "{path}: {body}");
+            assert_eq!(
+                message(&parse(&body)),
+                text("deny.vllm_instances"),
+                "{path}"
+            );
+        }
+        // Ohne Modell keine gemeinsame Adresse, auch nicht für /tokenize
+        for path in ["/vllm/v1/chat/completions", "/vllm/tokenize"] {
+            let (status, _, body) = p
+                .call("POST", path, Some(&key), Some(json!({ "messages": [] })))
+                .await;
+            assert_eq!(status, StatusCode::BAD_REQUEST, "{path}: {body}");
+            assert_eq!(message(&body), text("deny.model_missing"));
+        }
+        let (status, _, _) = p.call("GET", "/vllm/health", Some(&key), None).await;
+        assert_eq!(status, StatusCode::OK, "/health beantwortet der Proxy");
+        let (status, _, body) = p.call("GET", "/vllm/v1/models", Some(&key), None).await;
+        assert_eq!(status, StatusCode::OK);
+        assert_eq!(body, json!({ "object": "list", "data": [] }));
+        let (status, _, body) = p
+            .call(
+                "POST",
+                "/vllm/v1/chat/completions",
+                Some(&key),
+                Some(json!({ "model": "qwen2.5-0.5b", "messages": [] })),
+            )
+            .await;
+        assert_eq!(status, StatusCode::NOT_FOUND, "{body}");
+        assert!(
+            body["error"]["message"].is_string(),
+            "OpenAI-Format: {body}"
+        );
+    }
+
+    #[tokio::test]
+    async fn only_inference_methods_are_forwarded() {
+        let p = TestProxy::start("").await;
+        let key = p.key("admin", true);
+        let body = json!({ "model": "smollm2:135m", "messages": [] });
+        for method in ["DELETE", "PUT", "PATCH"] {
+            let (status, _, v) = p
+                .call(method, "/ollama/api/chat", Some(&key), Some(body.clone()))
+                .await;
+            assert_eq!(status, StatusCode::METHOD_NOT_ALLOWED, "{method}: {v}");
+            assert_eq!(
+                message(&v),
+                text_with("deny.method", "method", method),
+                "Ollama-Format"
+            );
+        }
+        let (status, _, v) = p
+            .call(
+                "DELETE",
+                "/llamacpp/completion",
+                Some(&key),
+                Some(json!({ "model": "smollm2-135m" })),
+            )
+            .await;
+        assert_eq!(status, StatusCode::METHOD_NOT_ALLOWED);
+        assert!(v["error"]["message"].is_string(), "OpenAI-Format: {v}");
+        assert!(p.engine.seen("/api/chat").is_empty());
+        assert!(p.engine.seen("/completion").is_empty());
+        assert!(
+            p.engine.loaded().is_empty(),
+            "abgelehnt, bevor geladen wird"
+        );
+    }
+
+    #[tokio::test]
+    async fn ollama_field_names_must_be_canonical() {
+        let p = TestProxy::start("").await;
+        let key = p.key("admin", true);
+        // Go läse "Model" als model und "Options"/"Keep_alive" als die echten Felder
+        for body in [
+            json!({ "Model": "qwen3:0.6b", "model": "smollm2:135m", "messages": [] }),
+            json!({ "model": "smollm2:135m", "prompt": "Hi", "Options": { "num_ctx": 99999 } }),
+            json!({ "model": "smollm2:135m", "prompt": "Hi", "\u{212a}eep_alive": 0 }),
+        ] {
+            let (status, _, v) = p
+                .call("POST", "/ollama/api/chat", Some(&key), Some(body.clone()))
+                .await;
+            assert_eq!(status, StatusCode::BAD_REQUEST, "{body}: {v}");
+            assert_eq!(message(&v), text("deny.field_case"));
+        }
+        assert!(p.engine.seen("/api/chat").is_empty());
+        assert!(p.engine.loaded().is_empty());
+    }
+
+    #[tokio::test]
+    async fn llamacpp_query_may_not_name_or_autoload_a_model() {
+        let p = TestProxy::start("").await;
+        let key = p.key("admin", true);
+        for path in [
+            "/llamacpp/props?model=smollm2-135m",
+            "/llamacpp/props?autoload=true",
+            "/llamacpp/props?%4dodel=smollm2-135m",
+            "/llamacpp/props?a=1&%61utoload=1",
+            "/llamacpp/v1/chat/completions?model=smollm2-135m",
+        ] {
+            let (status, body) = p.raw("GET", path, &key, "").await;
+            assert_eq!(status, 400, "{path}: {body}");
+            assert_eq!(message(&parse(&body)), text("deny.query_model"), "{path}");
+        }
+        // Der Abgleich fragt /props ohne Query ab; mit Query kam nichts an
+        assert!(p.engine.seen("/props").iter().all(|s| s.query.is_none()));
+        assert!(p.engine.seen("/v1/chat/completions").is_empty());
+        // Die Modellliste beantwortet der Proxy selbst; die Query erreicht die Engine nicht
+        let (status, _, body) = p
+            .call("GET", "/llamacpp/v1/models?model=x", Some(&key), None)
+            .await;
+        assert_eq!(status, StatusCode::OK, "{body}");
+        assert_eq!(names(&body, "data", "id"), ["smollm2-135m"]);
+        let seen = p.engine.seen("/v1/models");
+        assert!(!seen.is_empty() && seen.iter().all(|s| s.query.is_none()));
+        // Andere Parameter gehen durch
+        let (status, _, _) = p
+            .call("GET", "/llamacpp/props?fail_on_no_slot=1", Some(&key), None)
+            .await;
+        assert_eq!(status, StatusCode::OK);
+        assert_eq!(
+            p.engine.seen("/props").last().unwrap().query.as_deref(),
+            Some("fail_on_no_slot=1")
+        );
+        assert!(p.engine.loaded().is_empty(), "nichts geladen");
+    }
+
+    #[tokio::test]
+    async fn post_without_model_is_rejected_except_for_tokenizing() {
+        let p = TestProxy::start("").await;
+        let key = p.key("admin", true);
+        for (path, openai) in [
+            ("/ollama/api/chat", false),
+            ("/api/generate", false),
+            ("/ollama/v1/chat/completions", false),
+            ("/llamacpp/completion", true),
+            ("/llamacpp/v1/chat/completions", true),
+            ("/llamacpp/rerank", true),
+        ] {
+            let (status, _, v) = p
+                .call(
+                    "POST",
+                    path,
+                    Some(&key),
+                    Some(json!({ "messages": [{ "role": "user", "content": "hi" }], "prompt": "hi" })),
+                )
+                .await;
+            assert_eq!(status, StatusCode::BAD_REQUEST, "{path}: {v}");
+            assert_eq!(message(&v), text("deny.model_missing"), "{path}");
+            assert_eq!(v["error"].is_object(), openai, "{path}: Format {v}");
+        }
+        // Auch ohne Body: das Modellfeld fehlt
+        let (status, _, _) = p
+            .call("POST", "/llamacpp/completion", Some(&key), None)
+            .await;
+        assert_eq!(status, StatusCode::BAD_REQUEST);
+        for path in [
+            "/api/chat",
+            "/api/generate",
+            "/v1/chat/completions",
+            "/completion",
+            "/rerank",
+        ] {
+            assert!(prompted(&p, path).is_empty(), "{path} darf nicht ankommen");
+        }
+        // /tokenize rechnet nichts und geht ohne Modell an die Engine
+        let (status, _, v) = p
+            .call(
+                "POST",
+                "/llamacpp/tokenize",
+                Some(&key),
+                Some(json!({ "content": "Hallo" })),
+            )
+            .await;
+        assert_eq!(status, StatusCode::OK, "{v}");
+        assert_eq!(v["tokens"], json!([1, 2, 3]));
+        assert_eq!(
+            p.engine.seen("/tokenize")[0].body,
+            json!({ "content": "Hallo" })
+        );
+        assert!(p.engine.loaded().is_empty(), "nichts geladen");
+    }
+
+    #[tokio::test]
+    async fn ollama_load_options_are_stripped_before_forwarding() {
+        let p = TestProxy::start("").await;
+        let key = p.key("admin", false);
+        let (status, _, v) = p
+            .call(
+                "POST",
+                "/ollama/api/generate",
+                Some(&key),
+                Some(json!({
+                    "model": "smollm2:135m", "prompt": "Hi", "stream": false, "keep_alive": 0,
+                    "options": { "num_predict": 2, "num_ctx": 99999, "num_gpu": 0,
+                                 "use_mmap": false, "temperature": 0.5 },
+                })),
+            )
+            .await;
+        assert_eq!(status, StatusCode::OK, "{v}");
+        let seen = prompted(&p, "/api/generate");
+        assert_eq!(seen.len(), 1);
+        assert_eq!(
+            seen[0].body["options"],
+            json!({ "num_predict": 2, "temperature": 0.5 }),
+            "Sampling bleibt, Ladeoptionen nicht"
+        );
+        assert_eq!(
+            seen[0].body["keep_alive"],
+            json!(-1),
+            "Entladen entscheidet der Proxy"
+        );
+        assert!(
+            p.engine.loaded().contains(&"smollm2:135m".to_string()),
+            "keep_alive 0 des Clients entlädt nicht"
+        );
+        // Auch über die OpenAI-kompatiblen Endpunkte
+        let (status, _, v) = p
+            .call(
+                "POST",
+                "/ollama/v1/chat/completions",
+                Some(&key),
+                Some(
+                    json!({ "model": "smollm2:135m", "messages": [], "keep_alive": 0,
+                             "options": { "num_ctx": 1 } }),
+                ),
+            )
+            .await;
+        assert_eq!(status, StatusCode::OK, "{v}");
+        let seen = p.engine.seen("/v1/chat/completions");
+        assert_eq!(seen[0].body["options"], json!({}));
+        assert_eq!(seen[0].body["keep_alive"], json!(-1));
+    }
+
+    #[tokio::test]
+    async fn llamacpp_slot_choice_is_removed_before_forwarding() {
+        let p = TestProxy::start("").await;
+        let key = p.key("admin", false);
+        let (status, _, v) = p
+            .call(
+                "POST",
+                "/llamacpp/completion",
+                Some(&key),
+                Some(
+                    json!({ "model": "smollm2-135m", "prompt": "Hi", "n_predict": 2,
+                             "id_slot": 3, "slot_id": 1 }),
+                ),
+            )
+            .await;
+        assert_eq!(status, StatusCode::OK, "{v}");
+        let seen = p.engine.seen("/completion");
+        assert_eq!(seen.len(), 1);
+        assert_eq!(
+            seen[0].body,
+            json!({ "model": "smollm2-135m", "prompt": "Hi", "n_predict": 2 })
+        );
+        // Geladen hat der Proxy, nicht die Engine von sich aus
+        assert_eq!(p.engine.seen("/models/load").len(), 1);
+    }
+
+    #[tokio::test]
+    async fn single_ollama_models_are_answered_by_the_proxy() {
+        let p = TestProxy::start("").await;
+        let key = p.key("admin", false);
+        for path in ["/ollama/v1/models/smollm2:135m", "/v1/models/smollm2:135m"] {
+            let (status, _, v) = p.call("GET", path, Some(&key), None).await;
+            assert_eq!(status, StatusCode::OK, "{path}: {v}");
+            assert_eq!(v["id"], "smollm2:135m");
+            assert_eq!(v["object"], "model");
+        }
+        let (status, _, v) = p
+            .call("GET", "/ollama/v1/models/gibt-es-nicht", Some(&key), None)
+            .await;
+        assert_eq!(status, StatusCode::NOT_FOUND);
+        assert_eq!(
+            message(&v),
+            text_with("deny.unknown_model", "model", "gibt-es-nicht")
+        );
+        assert!(p.engine.seen("/v1/models/smollm2:135m").is_empty());
+        assert!(p.engine.seen("/v1/models/gibt-es-nicht").is_empty());
+
+        // Ein Key mit Kontingent sieht nur die freigegebenen Modelle
+        let restricted = quota_key(&p, &plain_quota(Some(&["ollama/smollm2:135m"]), None));
+        let (status, _, _) = p
+            .call(
+                "GET",
+                "/ollama/v1/models/smollm2:135m",
+                Some(&restricted),
+                None,
+            )
+            .await;
+        assert_eq!(status, StatusCode::OK);
+        let (status, _, v) = p
+            .call(
+                "GET",
+                "/ollama/v1/models/qwen3:0.6b",
+                Some(&restricted),
+                None,
+            )
+            .await;
+        assert_eq!(status, StatusCode::NOT_FOUND, "nicht freigegeben: {v}");
+    }
+
+    #[tokio::test]
+    async fn restricted_key_sees_and_uses_only_its_models() {
+        let p = TestProxy::start("").await;
+        let key = quota_key(&p, &plain_quota(Some(&["ollama/smollm2:135m"]), None));
+        for path in ["/ollama/api/tags", "/api/tags"] {
+            let (status, _, v) = p.call("GET", path, Some(&key), None).await;
+            assert_eq!(status, StatusCode::OK);
+            assert_eq!(names(&v, "models", "name"), ["smollm2:135m"], "{path}");
+        }
+        let (_, _, v) = p.call("GET", "/ollama/v1/models", Some(&key), None).await;
+        assert_eq!(
+            v["data"],
+            json!([]),
+            "die Attrappe nennt unter /v1/models die Modelle von llama-server, nicht freigegeben"
+        );
+        let (status, _, v) = p.call("GET", "/llamacpp/v1/models", Some(&key), None).await;
+        assert_eq!(status, StatusCode::OK);
+        assert_eq!(v["data"], json!([]), "llama-server ist nicht freigegeben");
+
+        let (status, _, v) = p
+            .call(
+                "POST",
+                "/ollama/api/generate",
+                Some(&key),
+                Some(json!({ "model": "qwen3:0.6b", "prompt": "Hi", "stream": false })),
+            )
+            .await;
+        assert_eq!(status, StatusCode::FORBIDDEN, "{v}");
+        // Metadaten auch nur für freigegebene Modelle
+        let (status, _, _) = p
+            .call(
+                "POST",
+                "/ollama/api/show",
+                Some(&key),
+                Some(json!({ "model": "qwen3:0.6b" })),
+            )
+            .await;
+        assert_eq!(status, StatusCode::FORBIDDEN);
+        assert!(p.engine.seen("/api/show").is_empty());
+        assert!(!p.engine.loaded().contains(&"qwen3:0.6b".to_string()));
+        let (status, _, _) = p
+            .call(
+                "POST",
+                "/ollama/api/show",
+                Some(&key),
+                Some(json!({ "model": "smollm2:135m" })),
+            )
+            .await;
+        assert_eq!(status, StatusCode::OK);
+        assert_eq!(p.engine.seen("/api/show").len(), 1);
+        assert!(p.engine.loaded().is_empty(), "/api/show lädt nichts");
+    }
+
+    #[tokio::test]
+    async fn exhausted_quota_stops_requests_before_the_engine() {
+        let p = TestProxy::start("").await;
+        let key = quota_key(&p, &plain_quota(None, Some(1)));
+        let body = json!({ "model": "smollm2:135m", "prompt": "Hi", "stream": false });
+        let (status, _, v) = p
+            .call(
+                "POST",
+                "/ollama/api/generate",
+                Some(&key),
+                Some(body.clone()),
+            )
+            .await;
+        assert_eq!(status, StatusCode::OK, "{v}");
+        let (status, _, v) = p
+            .call("POST", "/ollama/api/generate", Some(&key), Some(body))
+            .await;
+        assert_eq!(status, StatusCode::TOO_MANY_REQUESTS, "{v}");
+        assert_eq!(prompted(&p, "/api/generate").len(), 1);
+    }
+
+    #[tokio::test]
+    async fn key_whose_quota_is_gone_is_refused() {
+        let p = TestProxy::start("").await;
+        let key = quota_key(&p, &plain_quota(None, None));
+        // Wie nach dem Entfernen eines Kontingents, an dem der Key noch hängt
+        p.db()
+            .conn()
+            .execute_batch(
+                "PRAGMA foreign_keys = OFF;
+                 UPDATE api_keys SET quota_id = 9999 WHERE name = 'kurs';
+                 PRAGMA foreign_keys = ON;",
+            )
+            .unwrap();
+        let (status, _, v) = p
+            .call(
+                "POST",
+                "/ollama/api/generate",
+                Some(&key),
+                Some(json!({ "model": "smollm2:135m", "prompt": "Hi" })),
+            )
+            .await;
+        assert_eq!(status, StatusCode::FORBIDDEN, "{v}");
+        assert_eq!(message(&v), text("deny.quota_gone"));
+        let (status, _, v) = p.call("GET", "/ollama/api/tags", Some(&key), None).await;
+        assert_eq!(status, StatusCode::FORBIDDEN, "auch keine Liste: {v}");
+        let (status, _, _) = p
+            .call("GET", "/ollama/v1/models/smollm2:135m", Some(&key), None)
+            .await;
+        assert_eq!(status, StatusCode::FORBIDDEN);
+        assert!(p.engine.seen("/api/generate").is_empty());
+        assert!(
+            p.engine.seen("/api/tags").len() <= 1,
+            "nur der Abgleich beim Start"
+        );
+    }
+
+    #[tokio::test]
+    async fn missing_invalid_or_revoked_keys_are_refused() {
+        let p = TestProxy::start("").await;
+        let (status, _, v) = p.call("GET", "/ollama/api/tags", None, None).await;
+        assert_eq!(status, StatusCode::UNAUTHORIZED);
+        assert_eq!(message(&v), text("deny.key_missing"));
+        let (status, _, v) = p
+            .call("GET", "/ollama/api/tags", Some("omega-falsch"), None)
+            .await;
+        assert_eq!(status, StatusCode::UNAUTHORIZED);
+        assert_eq!(message(&v), text("deny.key_invalid"));
+        let user = p.user("admin", Role::Admin);
+        let (id, key) = p
+            .db()
+            .create_key("system", "alt", false, None, Some(user.id))
+            .unwrap();
+        p.db().revoke_key("system", id).unwrap();
+        for path in [
+            "/ollama/api/generate",
+            "/llamacpp/completion",
+            "/vllm/v1/completions",
+        ] {
+            let (status, _, _) = p
+                .call(
+                    "POST",
+                    path,
+                    Some(&key),
+                    Some(json!({ "model": "smollm2:135m", "prompt": "Hi" })),
+                )
+                .await;
+            assert_eq!(status, StatusCode::UNAUTHORIZED, "{path}");
+        }
+        // Statusabfragen gehen ohne Key, aber nur als GET und ohne Body
+        let (status, _, v) = p
+            .call(
+                "GET",
+                "/ollama/api/version",
+                None,
+                Some(json!({ "model": "qwen3:0.6b", "prompt": "Hi" })),
+            )
+            .await;
+        assert_eq!(status, StatusCode::OK, "{v}");
+        assert_eq!(
+            p.engine.seen("/api/version")[0].body,
+            Value::Null,
+            "Body verworfen"
+        );
+        let (status, _, _) = p
+            .call(
+                "POST",
+                "/api/version",
+                None,
+                Some(json!({ "model": "qwen3:0.6b" })),
+            )
+            .await;
+        assert_eq!(status, StatusCode::UNAUTHORIZED);
+        assert!(prompted(&p, "/api/generate").is_empty());
+        assert!(p.engine.loaded().is_empty());
+    }
+
+    #[tokio::test]
+    async fn uncensored_models_are_separated_from_normal_keys() {
+        let p = TestProxy::start("").await;
+        p.db()
+            .set_model_uncensored("system", "ollama/smollm2:135m", true)
+            .unwrap();
+        let normal = p.key("admin", false);
+        let user = p.user("admin", Role::Admin);
+        let (_, unc) = p
+            .db()
+            .create_uncensored_key("system", "unc", None, Some(user.id), None, "Test")
+            .unwrap();
+        let generate = |model: &str| json!({ "model": model, "prompt": "Hi", "stream": false });
+
+        let (_, _, v) = p.call("GET", "/ollama/api/tags", Some(&normal), None).await;
+        assert_eq!(names(&v, "models", "name"), ["qwen3:0.6b"]);
+        let (status, _, v) = p
+            .call(
+                "POST",
+                "/ollama/api/generate",
+                Some(&normal),
+                Some(generate("smollm2:135m")),
+            )
+            .await;
+        assert_eq!(status, StatusCode::FORBIDDEN);
+        assert_eq!(
+            message(&v),
+            text_with("deny.not_for_key", "model", "smollm2:135m"),
+            "verrät nicht, dass es uncensored ist"
+        );
+
+        let (_, _, v) = p.call("GET", "/ollama/api/tags", Some(&unc), None).await;
+        assert_eq!(names(&v, "models", "name"), ["smollm2:135m"]);
+        let (status, _, v) = p
+            .call(
+                "POST",
+                "/ollama/api/generate",
+                Some(&unc),
+                Some(generate("qwen3:0.6b")),
+            )
+            .await;
+        assert_eq!(status, StatusCode::FORBIDDEN);
+        assert_eq!(
+            message(&v),
+            text_with("deny.unc_only", "model", "qwen3:0.6b")
+        );
+        assert!(prompted(&p, "/api/generate").is_empty());
+        assert!(p.engine.loaded().is_empty());
+
+        let (status, _, v) = p
+            .call(
+                "POST",
+                "/ollama/api/generate",
+                Some(&unc),
+                Some(generate("smollm2:135m")),
+            )
+            .await;
+        assert_eq!(status, StatusCode::OK, "{v}");
+        // Super-Keys sehen beides
+        let sup = p.key("admin", true);
+        let (_, _, v) = p.call("GET", "/ollama/api/tags", Some(&sup), None).await;
+        assert_eq!(names(&v, "models", "name"), ["qwen3:0.6b", "smollm2:135m"]);
+    }
+
+    #[tokio::test]
+    async fn model_lists_are_merged_and_survive_a_failing_node() {
+        let engine = FakeEngine::start().await;
+        let other = ListEngine::start(&["smollm2:135m", "gemma3:270m"]).await;
+        let toml = format!(
+            "{}\n[[nodes]]\nname = \"n2\"\nmemory_total_mb = 4000\nollama = {{ url = \"{}\" }}\n",
+            config_with(&engine, ""),
+            other.url
+        );
+        let p = TestProxy::with_config(&toml, engine).await;
+        let key = p.key("admin", false);
+        let (status, _, v) = p.call("GET", "/ollama/api/tags", Some(&key), None).await;
+        assert_eq!(status, StatusCode::OK);
+        assert_eq!(
+            names(&v, "models", "name"),
+            ["gemma3:270m", "qwen3:0.6b", "smollm2:135m"],
+            "vereinigt, ohne Doppelte"
+        );
+        // n2 fällt nach dem Abgleich aus und antwortet mit Text statt JSON
+        other.down.store(true, Ordering::SeqCst);
+        let (status, _, v) = p.call("GET", "/ollama/api/tags", Some(&key), None).await;
+        assert_eq!(status, StatusCode::OK, "{v}");
+        assert_eq!(names(&v, "models", "name"), ["qwen3:0.6b", "smollm2:135m"]);
+    }
+
+    #[tokio::test]
+    async fn model_lists_fail_only_when_every_node_is_down() {
+        let engine = FakeEngine::start().await;
+        let dead = closed_port().await;
+        let toml = format!(
+            "listen = \"127.0.0.1:0\"\n\n[[nodes]]\nname = \"n1\"\nmemory_total_mb = 4000\n\
+             ollama = {{ url = \"{dead}\" }}\nllamacpp = {{ url = \"{dead}\" }}\n"
+        );
+        let p = TestProxy::with_config(&toml, engine).await;
+        let key = p.key("admin", false);
+        let (status, _, v) = p.call("GET", "/ollama/api/tags", Some(&key), None).await;
+        assert_eq!(status, StatusCode::BAD_GATEWAY);
+        assert_eq!(message(&v), text("deny.backend_down"));
+        assert!(v["error"].is_string(), "Ollama-Format: {v}");
+        let (status, _, v) = p.call("GET", "/llamacpp/v1/models", Some(&key), None).await;
+        assert_eq!(status, StatusCode::BAD_GATEWAY);
+        assert!(v["error"]["message"].is_string(), "OpenAI-Format: {v}");
+    }
+
+    #[tokio::test]
+    async fn model_lists_are_empty_when_all_nodes_are_out_of_the_pool() {
+        let p = TestProxy::start("").await;
+        let key = p.key("admin", false);
+        p.db().pool_out("system", "n1", "Wartung").unwrap();
+        p.state.sched.apply_schedule().await;
+        let (status, _, v) = p.call("GET", "/ollama/api/tags", Some(&key), None).await;
+        assert_eq!(status, StatusCode::OK);
+        assert_eq!(v, json!({ "models": [] }));
+        let (status, _, v) = p.call("GET", "/llamacpp/models", Some(&key), None).await;
+        assert_eq!(status, StatusCode::OK);
+        assert_eq!(v, json!({ "data": [], "object": "list" }));
+    }
+
+    #[tokio::test]
+    async fn status_page_only_for_admins_and_browsers_get_the_ui() {
+        let p = TestProxy::start("").await;
+        let admin = p.key("admin", false);
+        let (status, _, v) = p.call("GET", "/omega/status", Some(&admin), None).await;
+        assert_eq!(status, StatusCode::OK, "{v}");
+        let user = p.user("student", Role::User);
+        let (_, key) = p
+            .db()
+            .create_key("system", "s", false, None, Some(user.id))
+            .unwrap();
+        let (status, _, _) = p.call("GET", "/omega/status", Some(&key), None).await;
+        assert_eq!(status, StatusCode::FORBIDDEN);
+        // Ein Browser auf der Wurzel landet bei der Oberfläche, nicht bei Ollama
+        let r = p
+            .http
+            .get(format!("{}/", p.url))
+            .header("Accept", "text/html")
+            .send()
+            .await
+            .unwrap();
+        assert_eq!(r.status(), StatusCode::TEMPORARY_REDIRECT);
+        assert_eq!(r.headers()["location"], "/omega/");
+        assert!(p.engine.seen("/").is_empty());
+    }
 }

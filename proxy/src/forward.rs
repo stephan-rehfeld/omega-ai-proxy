@@ -830,6 +830,46 @@ mod tests {
     }
 
     #[test]
+    fn broken_json_lines_are_skipped() {
+        let u = scan(&[
+            b"{kaputt\n",
+            b"{\"prompt_eval_count\":3,\"eval_count\":4}\n",
+        ]);
+        assert_eq!((u.prompt_tokens, u.completion_tokens), (Some(3), Some(4)));
+        // Eine kaputte Zeile ist auch kein Stück Ausgabe
+        assert_eq!(estimated(&[b"{kaputt\n"], true), None);
+    }
+
+    #[test]
+    fn tail_object_with_escapes_and_spaces() {
+        // Zeichenketten im usage-Objekt mit escapten Anführungszeichen und Klammern, der
+        // Schlüssel mit Leerzeichen nach dem Komma
+        let usage = br#"{"note":"a\"}b\\","prompt_tokens":3,"completion_tokens":4}"#;
+        let line = [&b"x\",\"n\":1, \n  \"usage\": "[..], usage, b"}"].concat();
+        let line = line.as_slice();
+        assert_eq!(json_object_after(line, br#""usage""#), Some(&usage[..]));
+        assert_eq!(tail_counts(line), Some((Some(3), Some(4))));
+        // Verschachtelte Objekte im usage-Objekt; ein späteres "usage":null zählt nicht
+        let nested = br#"x","usage":{"prompt_tokens":5,"details":{"cached":1},"completion_tokens":6},"usage":null}"#;
+        assert_eq!(tail_counts(nested), Some((Some(5), Some(6))));
+    }
+
+    #[test]
+    fn tail_number_must_be_a_number() {
+        // Das letzte Vorkommen ist keine Zahl: das davor gilt
+        let line = br#"x","eval_count":7,"extra":{"eval_count":"viele"}}"#;
+        assert_eq!(number_after(line, br#""eval_count""#), Some(7));
+        assert_eq!(tail_counts(line), Some((None, Some(7))));
+        // Ein escaptes Vorkommen im Modelltext danach zählt nicht
+        let escaped = br#"x","eval_count":8,"content":"\"eval_count\":99"}"#;
+        assert_eq!(number_after(escaped, br#""eval_count""#), Some(8));
+        assert_eq!(
+            number_after(br#"x","eval_count":12abc}"#, br#""eval_count""#),
+            None
+        );
+    }
+
+    #[test]
     fn model_text_does_not_write_itself_into_the_accounting() {
         // Modelltext erscheint in der Antwort escapend: \"usage\"… — solche Vorkommen dürfen
         // nicht gebucht werden, auch nicht, wenn sie das letzte Vorkommen im behaltenen Ende sind
@@ -958,5 +998,168 @@ mod tests {
         count.refund();
         drop(count);
         assert_eq!(requests(&db), 1);
+    }
+
+    /// Datenbank mit Key, Benutzer und einer laufenden Aufzeichnung über `count` Anfragen
+    fn recorded(count: u32) -> (Arc<Db>, Arc<Recorder>, i64, i64) {
+        let db = Arc::new(Db::open(":memory:").unwrap());
+        let file = std::env::temp_dir().join(format!("omega-fwd-{}.key", rand::random::<u64>()));
+        let recorder = Arc::new(Recorder {
+            cfg: Default::default(),
+            vault: crate::recording::Vault::load_or_create(file.to_str().unwrap()).unwrap(),
+        });
+        let _ = std::fs::remove_file(&file);
+        let uid = db
+            .create_user("system", "nutzer", None, crate::accounts::Role::User)
+            .unwrap();
+        let (key_id, _) = db
+            .create_key("system", "k", false, None, Some(uid))
+            .unwrap();
+        let rec = db
+            .start_recording("system", key_id, uid, count, &recorder.cfg, &recorder.vault)
+            .unwrap();
+        (db, recorder, key_id, rec)
+    }
+
+    fn capture_for(db: &Db, key_id: i64, rec: i64) -> Capture {
+        let (id, seq) = db.reserve_recording(key_id).unwrap().unwrap();
+        assert_eq!(id, rec);
+        Capture {
+            recording_id: rec,
+            seq,
+            at: Local::now(),
+            endpoint: "ollama /api/chat".into(),
+            model: Some("m".into()),
+            request: br#"{"model":"m"}"#.to_vec(),
+            response: Vec::new(),
+            limit: 1000,
+        }
+    }
+
+    fn request(
+        url: String,
+        db: &Arc<Db>,
+        recorder: &Arc<Recorder>,
+        (key_id, rec): (i64, i64),
+        t: DateTime<Local>,
+    ) -> Forward {
+        Forward {
+            method: Method::POST,
+            url,
+            headers: HeaderMap::new(),
+            body: Bytes::from_static(br#"{"model":"m"}"#),
+            usage: Usage {
+                key_id,
+                engine: "ollama",
+                path: "/api/chat".into(),
+                counted_at: Some(t),
+                ..Default::default()
+            },
+            guard: None,
+            engine: Engine::Ollama,
+            record: true,
+            capture: Some(capture_for(db, key_id, rec)),
+            recorder: recorder.clone(),
+            count: Some(RequestCount::new(db.clone(), key_id, None, None, t)),
+        }
+    }
+
+    fn usage_rows(db: &Db) -> Vec<(u16, bool)> {
+        let conn = db.conn();
+        let mut stmt = conn.prepare("SELECT status, aborted FROM usage").unwrap();
+        stmt.query_map([], |r| Ok((r.get(0)?, r.get(1)?)))
+            .unwrap()
+            .map(Result::unwrap)
+            .collect()
+    }
+
+    fn requests(db: &Db, key_id: i64, t: DateTime<Local>) -> u64 {
+        db.usage_of(Scope::Key(key_id), t)
+            .unwrap()
+            .into_iter()
+            .find(|(p, _)| *p == Period::Total)
+            .unwrap()
+            .1
+            .requests
+    }
+
+    #[tokio::test]
+    async fn unreachable_engine_gives_502_and_does_not_count() {
+        let (db, recorder, key_id, rec) = recorded(1);
+        let t = Local::now();
+        db.begin_request(key_id, None, None, t).unwrap().unwrap();
+        // Auf diesem Port lauscht niemand
+        let free = std::net::TcpListener::bind("127.0.0.1:0").unwrap();
+        let url = format!("http://{}/api/chat", free.local_addr().unwrap());
+        drop(free);
+        let f = request(url, &db, &recorder, (key_id, rec), t);
+        let resp = forward(&reqwest::Client::new(), db.clone(), f).await;
+        assert_eq!(resp.status(), StatusCode::BAD_GATEWAY);
+        assert_eq!(usage_rows(&db), [(502, false)]);
+        assert_eq!(requests(&db, key_id, t), 0, "zurückgebucht");
+        // Die Aufzeichnung hält die gescheiterte Anfrage fest und ist damit vollständig
+        let lines = db.recording_lines(rec, &recorder.vault).unwrap();
+        let entry: Value = serde_json::from_str(&lines[0]).unwrap();
+        assert_eq!(
+            (entry["status"].as_u64(), entry["aborted"].as_bool()),
+            (Some(502), Some(true))
+        );
+        assert!(db.recording(rec).unwrap().unwrap().ended_at.is_some());
+    }
+
+    #[tokio::test]
+    async fn client_leaving_before_the_answer_ends_the_capture() {
+        let app = axum::Router::new().route(
+            "/api/chat",
+            axum::routing::post(|| async {
+                tokio::time::sleep(std::time::Duration::from_secs(30)).await;
+                "zu spät"
+            }),
+        );
+        let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let addr = listener.local_addr().unwrap();
+        tokio::spawn(async move { axum::serve(listener, app).await.unwrap() });
+        let (db, recorder, key_id, rec) = recorded(1);
+        let t = Local::now();
+        db.begin_request(key_id, None, None, t).unwrap().unwrap();
+        let f = request(
+            format!("http://{addr}/api/chat"),
+            &db,
+            &recorder,
+            (key_id, rec),
+            t,
+        );
+        let http = reqwest::Client::new();
+        let gave_up = tokio::time::timeout(
+            std::time::Duration::from_millis(200),
+            forward(&http, db.clone(), f),
+        )
+        .await;
+        assert!(gave_up.is_err());
+        assert_eq!(usage_rows(&db), [(499, true)]);
+        assert_eq!(requests(&db, key_id, t), 0, "zurückgebucht");
+        let lines = db.recording_lines(rec, &recorder.vault).unwrap();
+        let entry: Value = serde_json::from_str(&lines[0]).unwrap();
+        assert_eq!(
+            (entry["status"].as_u64(), entry["aborted"].as_bool()),
+            (Some(499), Some(true))
+        );
+    }
+
+    #[test]
+    fn unwritable_capture_still_uses_up_its_slot() {
+        // Mit neuem Hauptschlüssel lassen sich laufende Aufzeichnungen nicht mehr schreiben
+        let (db, _, key_id, rec) = recorded(1);
+        let c = capture_for(&db, key_id, rec);
+        let file = std::env::temp_dir().join(format!("omega-fwd-{}.key", rand::random::<u64>()));
+        let other = Recorder {
+            cfg: Default::default(),
+            vault: crate::recording::Vault::load_or_create(file.to_str().unwrap()).unwrap(),
+        };
+        let _ = std::fs::remove_file(&file);
+        save_capture(&db, &other, &c, 200, false);
+        let r = db.recording(rec).unwrap().unwrap();
+        assert_eq!(r.written, 1);
+        assert_eq!(r.end_reason.as_deref(), Some("alle Anfragen aufgezeichnet"));
     }
 }

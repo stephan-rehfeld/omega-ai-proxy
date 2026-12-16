@@ -347,14 +347,17 @@ impl Auth {
             })?
             .to_string();
         let secure =
-            origin.scheme() == "https" || matches!(rp_id.as_str(), "localhost" | "127.0.0.1");
+            // Browser behandeln auch 127.0.0.1 als sicher, Passkeys brauchen aber einen Namen
+            origin.scheme() == "https" || rp_id == "localhost";
         if passkeys && !secure {
             bail!(crate::l!(
                 "ui.public_url muss mit https:// beginnen (außer bei localhost), sonst gehen keine Passkeys; ohne HTTPS \"passkey\" aus auth.methods nehmen",
                 "ui.public_url must start with https:// (except for localhost), otherwise passkeys do not work; without HTTPS remove \"passkey\" from auth.methods"
             ));
         }
-        let webauthn = if secure {
+        // Nur mit Passkeys: webauthn-rs lehnt manche Adressen ab, etwa eine IP als Host, und
+        // ohne Passkeys darf das den Start nicht verhindern
+        let webauthn = if secure && passkeys {
             Some(
                 WebauthnBuilder::new(&rp_id, &origin)
                     .with_context(|| {
@@ -950,9 +953,10 @@ impl Auth {
 }
 
 #[cfg(test)]
-mod tests {
+pub(crate) mod tests {
     use super::*;
     use crate::accounts::Role;
+    use serde_json::{Value, json};
 
     fn setup() -> (Db, Vault, Auth, User) {
         let db = Db::open(":memory:").unwrap();
@@ -1260,5 +1264,520 @@ mod tests {
         // Ohne Passkeys geht auch http:// im eigenen Netz, Passkeys dann nicht
         let plain = Auth::new(&ui("http://ai.home.arpa:8000"), false).unwrap();
         assert!(plain.webauthn().is_err());
+    }
+
+    #[test]
+    fn ip_address_works_without_passkeys() {
+        for url in ["http://127.0.0.1:8000", "https://192.168.1.10"] {
+            let ui = crate::config::UiConfig {
+                public_url: url.into(),
+                ..Default::default()
+            };
+            let auth = Auth::new(&ui, false).unwrap();
+            assert!(auth.webauthn.is_none(), "{url}");
+            assert!(
+                Auth::new(&ui, true).is_err(),
+                "{url}: Passkeys brauchen einen Namen"
+            );
+        }
+    }
+
+    #[test]
+    fn auth_needs_a_url_with_host() {
+        let ui = |url: &str| UiConfig {
+            public_url: url.into(),
+            ..UiConfig::default()
+        };
+        assert!(Auth::new(&ui("kein url"), false).is_err());
+        assert!(Auth::new(&ui("data:text/plain,x"), false).is_err());
+    }
+
+    #[test]
+    fn pending_operations_are_single_use_and_capped() {
+        let pending = Pending::new();
+        let first = pending.put(1u32);
+        assert_eq!(pending.take(&first), Some(1));
+        assert_eq!(pending.take(&first), None, "jeder Vorgang gilt nur einmal");
+        assert_eq!(pending.take("unbekannt"), None);
+        // Bei Überzahl weicht der älteste Eintrag, nicht der neue
+        let oldest = pending.put(0);
+        let ids: Vec<String> = (1..2000).map(|i| pending.put(i)).collect();
+        assert_eq!(pending.items.lock().unwrap().len(), 2000);
+        let newest = pending.put(2000);
+        assert_eq!(pending.items.lock().unwrap().len(), 2000);
+        assert_eq!(pending.take(&oldest), None, "der älteste ist verdrängt");
+        assert_eq!(pending.take(&ids[0]), Some(1));
+        assert_eq!(pending.take(&newest), Some(2000));
+    }
+
+    #[test]
+    fn totp_confirmation_and_foreign_codes() {
+        let (db, vault, auth, user) = setup();
+        let s = auth.totp_begin(&db, &vault, &user).unwrap();
+        // Ein zweites Einrichten vor der Bestätigung ersetzt das Geheimnis
+        let s2 = auth.totp_begin(&db, &vault, &user).unwrap();
+        assert_ne!(s.secret, s2.secret);
+        assert!(
+            !auth
+                .totp_confirm(&db, &vault, &user, &current_code(&auth, &s.secret))
+                .unwrap(),
+            "das alte Geheimnis gilt nicht mehr"
+        );
+        let step = now() as u64 / TOTP_STEP;
+        let code = |n: u64| code_at(&auth, &s2.secret, n * TOTP_STEP);
+        // Zu alte und zu neue Codes gelten nicht
+        assert!(
+            !auth
+                .totp_confirm(&db, &vault, &user, &code(step - 3))
+                .unwrap()
+        );
+        assert!(
+            !auth
+                .totp_confirm(&db, &vault, &user, &code(step + 3))
+                .unwrap()
+        );
+        assert!(
+            auth.totp_confirm(&db, &vault, &user, &code(step - 1))
+                .unwrap()
+        );
+        // Bestätigen geht nur einmal
+        assert!(auth.totp_confirm(&db, &vault, &user, &code(step)).is_err());
+        // Bestätigung eines heiklen Schritts mit der App: auch hier jeder Code nur einmal
+        let confirm = |c: String| {
+            auth.confirm(&db, &vault, &user, &Confirmation::Totp { code: c })
+                .unwrap()
+        };
+        assert_eq!(confirm("12 34 5".into()), None);
+        assert_eq!(confirm(code(step)), Some("Authenticator-App"));
+        assert_eq!(confirm(code(step)), None);
+        // Ein Code mit Leerzeichen wie in der App angezeigt
+        let spaced = code(step + 1);
+        let spaced = format!("{} {}", &spaced[..3], &spaced[3..]);
+        assert!(
+            auth.totp_login(&db, &vault, "mueller", &spaced)
+                .unwrap()
+                .is_some()
+        );
+        // Wer keine App hat, bestätigt damit nichts
+        db.create_user("system", "meier", None, Role::User).unwrap();
+        let meier = db.user_by_name("meier").unwrap().unwrap();
+        assert_eq!(
+            auth.confirm(
+                &db,
+                &vault,
+                &meier,
+                &Confirmation::Totp { code: code(step) }
+            )
+            .unwrap(),
+            None
+        );
+        assert!(
+            auth.totp_login(&db, &vault, "niemand", &code(step))
+                .unwrap()
+                .is_none()
+        );
+        assert!(!auth.totp_remove(&db, &meier).unwrap());
+    }
+
+    #[test]
+    fn totp_secret_from_another_vault_is_refused() {
+        let (db, vault, auth, user) = setup();
+        let s = auth.totp_begin(&db, &vault, &user).unwrap();
+        let step = now() as u64 / TOTP_STEP;
+        let code = |n: u64| code_at(&auth, &s.secret, n * TOTP_STEP);
+        assert!(
+            auth.totp_confirm(&db, &vault, &user, &code(step - 1))
+                .unwrap()
+        );
+        // Falscher recording.key: keine Anmeldung, aber auch kein Fehler
+        let key = std::env::temp_dir().join(format!("omega-test-{}.key", random_id()));
+        let other = Vault::load_or_create(key.to_str().unwrap()).unwrap();
+        let _ = std::fs::remove_file(&key);
+        assert!(
+            auth.totp_login(&db, &other, "mueller", &code(step))
+                .unwrap()
+                .is_none()
+        );
+        assert!(
+            auth.totp_login(&db, &vault, "mueller", &code(step))
+                .unwrap()
+                .is_some()
+        );
+    }
+
+    #[test]
+    fn passkey_registration_login_and_confirmation() {
+        let (db, vault, auth, user) = setup();
+        db.create_user("system", "meier", None, Role::User).unwrap();
+        let meier = db.user_by_name("meier").unwrap().unwrap();
+        let mut key = SoftPasskey::new(ORIGIN, 7);
+
+        assert!(auth.passkey_begin(&db, &user, "  ").is_err(), "ohne Namen");
+        let (id, options) = auth.passkey_begin(&db, &user, " Laptop ").unwrap();
+        let options = serde_json::to_value(&options).unwrap();
+        assert_eq!(options["publicKey"]["rp"]["id"], "localhost");
+        let cred = registration(key.create(&options));
+        assert!(auth.passkey_finish(&db, &user, "unbekannt", &cred).is_err());
+        // Der Vorgang gehört einem anderen Konto
+        assert!(auth.passkey_finish(&db, &meier, &id, &cred).is_err());
+        assert!(auth.methods(&db, &meier).unwrap().passkeys.is_empty());
+
+        // Antwort für eine fremde Seite
+        let (id, options) = auth.passkey_begin(&db, &user, "Fremd").unwrap();
+        let mut evil = SoftPasskey::new("http://evil.example.org", 8);
+        let cred = registration(evil.create(&serde_json::to_value(&options).unwrap()));
+        assert!(auth.passkey_finish(&db, &user, &id, &cred).is_err());
+        assert!(auth.methods(&db, &user).unwrap().passkeys.is_empty());
+
+        let (id, options) = auth.passkey_begin(&db, &user, "Laptop").unwrap();
+        let cred = registration(key.create(&serde_json::to_value(&options).unwrap()));
+        assert_eq!(
+            auth.passkey_finish(&db, &user, &id, &cred).unwrap(),
+            "Laptop"
+        );
+        assert!(
+            auth.passkey_finish(&db, &user, &id, &cred).is_err(),
+            "nur einmal"
+        );
+        let methods = auth.methods(&db, &user).unwrap();
+        assert!(methods.any() && !methods.totp);
+        assert_eq!(methods.passkeys.len(), 1);
+        assert_eq!(methods.passkeys[0].name, "Laptop");
+        assert_eq!(methods.passkeys[0].last_used_at, None);
+        // Beim nächsten Einrichten schließt der Browser den vorhandenen aus
+        let (_, options) = auth.passkey_begin(&db, &user, "Zweiter").unwrap();
+        let options = serde_json::to_value(&options).unwrap();
+        assert_eq!(
+            options["publicKey"]["excludeCredentials"][0]["id"],
+            b64u(&key.cred_id)
+        );
+
+        // Anmeldung
+        assert!(auth.passkey_login_begin(&db, "niemand").unwrap().is_none());
+        assert!(auth.passkey_login_begin(&db, "meier").unwrap().is_none());
+        let login = |key: &mut SoftPasskey, tamper: bool| {
+            let (id, options) = auth.passkey_login_begin(&db, "mueller").unwrap().unwrap();
+            let options = serde_json::to_value(&options).unwrap();
+            (id, assertion(key.get(&options, tamper)))
+        };
+        let (id, cred) = login(&mut key, true);
+        assert!(
+            auth.passkey_login_finish(&db, &id, &cred)
+                .unwrap()
+                .is_none(),
+            "verfälscht"
+        );
+        let (id, cred) = login(&mut key, false);
+        let (id2, cred2) = login(&mut key, false);
+        assert!(
+            auth.passkey_login_finish(&db, &id2, &cred)
+                .unwrap()
+                .is_none(),
+            "falsche Challenge"
+        );
+        assert_eq!(
+            auth.passkey_login_finish(&db, &id, &cred)
+                .unwrap()
+                .unwrap()
+                .id,
+            user.id
+        );
+        assert!(
+            auth.passkey_login_finish(&db, &id, &cred)
+                .unwrap()
+                .is_none(),
+            "nur einmal"
+        );
+        assert!(
+            auth.passkey_login_finish(&db, &id2, &cred2)
+                .unwrap()
+                .is_none(),
+            "Challenge verbraucht"
+        );
+        assert!(
+            auth.methods(&db, &user).unwrap().passkeys[0]
+                .last_used_at
+                .is_some()
+        );
+        // Der Passkey eines anderen Kontos taugt nicht
+        let mut other = SoftPasskey::new(ORIGIN, 9);
+        let (id, options) = auth.passkey_begin(&db, &meier, "Handy").unwrap();
+        let cred = registration(other.create(&serde_json::to_value(&options).unwrap()));
+        auth.passkey_finish(&db, &meier, &id, &cred).unwrap();
+        let (id, cred) = login(&mut other, false);
+        assert!(
+            auth.passkey_login_finish(&db, &id, &cred)
+                .unwrap()
+                .is_none()
+        );
+
+        // Bestätigung eines heiklen Schritts, getrennt von der Anmeldung
+        let confirm = |user: &User, id: String, credential: PublicKeyCredential| {
+            auth.confirm(
+                &db,
+                &vault,
+                user,
+                &Confirmation::Passkey {
+                    id,
+                    credential: Box::new(credential),
+                },
+            )
+            .unwrap()
+        };
+        let (id, cred) = login(&mut key, false);
+        assert_eq!(
+            confirm(&user, id, cred),
+            None,
+            "eine Anmelde-Challenge bestätigt nichts"
+        );
+        let challenge = |user: &User, key: &mut SoftPasskey| {
+            let (id, options) = auth.confirm_passkey_begin(&db, user).unwrap().unwrap();
+            (
+                id,
+                assertion(key.get(&serde_json::to_value(&options).unwrap(), false)),
+            )
+        };
+        let (id, cred) = challenge(&user, &mut key);
+        assert_eq!(
+            confirm(&meier, id, cred),
+            None,
+            "Challenge eines anderen Kontos"
+        );
+        let (id, cred) = challenge(&user, &mut key);
+        assert_eq!(confirm(&user, id.clone(), cred.clone()), Some("Passkey"));
+        assert_eq!(confirm(&user, id, cred), None, "nur einmal");
+        let (id, _) = challenge(&user, &mut key);
+        assert!(
+            auth.passkey_login_finish(
+                &db,
+                &id,
+                &assertion(key.get(
+                    &json!({"publicKey": {"rpId": "localhost", "challenge": "AAAA"}}),
+                    false
+                ))
+            )
+            .unwrap()
+            .is_none()
+        );
+
+        // Gesperrte melden sich auch mit Passkey nicht an
+        let (id, cred) = login(&mut key, false);
+        db.set_blocked("system", "mueller", true).unwrap();
+        assert!(
+            auth.passkey_login_finish(&db, &id, &cred)
+                .unwrap()
+                .is_none()
+        );
+        assert!(auth.passkey_login_begin(&db, "mueller").unwrap().is_none());
+        db.set_blocked("system", "mueller", false).unwrap();
+
+        // Entfernen: nur eigene
+        let mine = auth.methods(&db, &user).unwrap().passkeys[0].id;
+        assert_eq!(auth.passkey_remove(&db, &meier, mine).unwrap(), None);
+        assert_eq!(
+            auth.passkey_remove(&db, &user, mine).unwrap().as_deref(),
+            Some("Laptop")
+        );
+        assert_eq!(auth.passkey_remove(&db, &user, mine).unwrap(), None);
+        assert!(auth.confirm_passkey_begin(&db, &user).unwrap().is_none());
+        // Zurücksetzen entfernt Passkeys und beendet die Sitzungen
+        let (_, token) = db.create_session(&meier, 1, "Test").unwrap();
+        auth.reset(&db, "admin", &meier).unwrap();
+        assert!(auth.methods(&db, &meier).unwrap().passkeys.is_empty());
+        assert!(db.session_user(&token).unwrap().is_none());
+    }
+
+    #[test]
+    fn passkeys_need_a_secure_address() {
+        let (db, _, _, user) = setup();
+        let ui = UiConfig {
+            public_url: "http://ai.home.arpa".into(),
+            ..UiConfig::default()
+        };
+        let auth = Auth::new(&ui, false).unwrap();
+        assert!(auth.passkey_begin(&db, &user, "Laptop").is_err());
+        // Ohne Passkeys gibt es auch keine, die abzufragen wären
+        assert!(auth.passkey_login_begin(&db, "mueller").unwrap().is_none());
+    }
+
+    // Software-Passkey wie tests/multispark/passkey.py: erzeugt die Antworten, die ein Browser
+    // mit einem Authenticator (ES256, Attestation "none") auf die Optionen schicken würde.
+
+    /// Adresse der Oberfläche in den Tests (Vorgabe von ui.public_url)
+    pub(crate) const ORIGIN: &str = "http://localhost:8000";
+
+    /// CBOR, nur so weit die Attestation es braucht
+    enum Cbor {
+        Int(i64),
+        Bytes(Vec<u8>),
+        Text(&'static str),
+        Map(Vec<(Cbor, Cbor)>),
+    }
+
+    impl Cbor {
+        fn encode(&self, out: &mut Vec<u8>) {
+            fn head(out: &mut Vec<u8>, major: u8, n: usize) {
+                let m = major << 5;
+                match n {
+                    0..=23 => out.push(m | n as u8),
+                    24..=255 => out.extend([m | 24, n as u8]),
+                    _ => {
+                        out.push(m | 25);
+                        out.extend((n as u16).to_be_bytes());
+                    }
+                }
+            }
+            match self {
+                Cbor::Int(i) if *i >= 0 => head(out, 0, *i as usize),
+                Cbor::Int(i) => head(out, 1, (-1 - *i) as usize),
+                Cbor::Bytes(b) => {
+                    head(out, 2, b.len());
+                    out.extend(b);
+                }
+                Cbor::Text(t) => {
+                    head(out, 3, t.len());
+                    out.extend(t.as_bytes());
+                }
+                Cbor::Map(m) => {
+                    head(out, 5, m.len());
+                    for (k, v) in m {
+                        k.encode(out);
+                        v.encode(out);
+                    }
+                }
+            }
+        }
+    }
+
+    /// Base64url ohne Auffüllen, wie WebAuthn es nimmt
+    pub(crate) fn b64u(data: &[u8]) -> String {
+        const ABC: &[u8; 64] = b"ABCDEFGHIJKLMNOPQRSTUVWXYZabcdefghijklmnopqrstuvwxyz0123456789-_";
+        let mut out = String::new();
+        for chunk in data.chunks(3) {
+            let n = chunk
+                .iter()
+                .enumerate()
+                .fold(0u32, |n, (i, b)| n | u32::from(*b) << (16 - 8 * i));
+            for i in 0..=chunk.len() {
+                out.push(ABC[(n >> (18 - 6 * i) & 63) as usize] as char);
+            }
+        }
+        out
+    }
+
+    /// Ganzzahl in DER (für die ECDSA-Signatur)
+    fn der_int(bytes: &[u8]) -> Vec<u8> {
+        let mut v: Vec<u8> = bytes.iter().copied().skip_while(|b| *b == 0).collect();
+        if v.first().is_none_or(|b| b & 0x80 != 0) {
+            v.insert(0, 0);
+        }
+        let mut out = vec![2, v.len() as u8];
+        out.extend(v);
+        out
+    }
+
+    pub(crate) struct SoftPasskey {
+        origin: String,
+        key: p256::ecdsa::SigningKey,
+        pub(crate) cred_id: Vec<u8>,
+        counter: u32,
+        user_handle: Value,
+    }
+
+    impl SoftPasskey {
+        /// `seed` macht Schlüssel und Kennung reproduzierbar; verschiedene Passkeys brauchen
+        /// verschiedene Werte
+        pub(crate) fn new(origin: &str, seed: u8) -> Self {
+            Self {
+                origin: origin.to_string(),
+                key: p256::ecdsa::SigningKey::from_slice(&[seed; 32]).unwrap(),
+                cred_id: vec![seed; 16],
+                counter: 0,
+                user_handle: Value::Null,
+            }
+        }
+
+        fn client_data(&self, kind: &str, challenge: &Value) -> Vec<u8> {
+            serde_json::to_vec(&json!({ "type": kind, "challenge": challenge,
+                "origin": self.origin, "crossOrigin": false }))
+            .unwrap()
+        }
+
+        /// Antwort auf die Optionen zum Einrichten (`/me/passkeys/start`)
+        pub(crate) fn create(&mut self, options: &Value) -> Value {
+            let p = &options["publicKey"];
+            self.user_handle = p["user"]["id"].clone();
+            let point = self.key.verifying_key().to_sec1_point(false);
+            let xy = point.as_bytes();
+            let cose = Cbor::Map(vec![
+                (Cbor::Int(1), Cbor::Int(2)),
+                (Cbor::Int(3), Cbor::Int(-7)),
+                (Cbor::Int(-1), Cbor::Int(1)),
+                (Cbor::Int(-2), Cbor::Bytes(xy[1..33].to_vec())),
+                (Cbor::Int(-3), Cbor::Bytes(xy[33..65].to_vec())),
+            ]);
+            let rp_id = p["rp"]["id"].as_str().unwrap();
+            let mut auth_data = Sha256::digest(rp_id.as_bytes()).to_vec();
+            auth_data.push(0x45); // UP, UV, AT
+            auth_data.extend(0u32.to_be_bytes());
+            auth_data.extend([0u8; 16]);
+            auth_data.extend((self.cred_id.len() as u16).to_be_bytes());
+            auth_data.extend(&self.cred_id);
+            cose.encode(&mut auth_data);
+            let mut attestation = Vec::new();
+            Cbor::Map(vec![
+                (Cbor::Text("fmt"), Cbor::Text("none")),
+                (Cbor::Text("attStmt"), Cbor::Map(vec![])),
+                (Cbor::Text("authData"), Cbor::Bytes(auth_data)),
+            ])
+            .encode(&mut attestation);
+            let id = b64u(&self.cred_id);
+            json!({ "id": id, "rawId": id, "type": "public-key", "extensions": {},
+                "response": { "attestationObject": b64u(&attestation),
+                    "clientDataJSON": b64u(&self.client_data("webauthn.create", &p["challenge"])) } })
+        }
+
+        /// Antwort auf die Optionen einer Anmeldung oder Bestätigung; mit `tamper` passt die
+        /// Signatur nicht mehr zu den Daten
+        pub(crate) fn get(&mut self, options: &Value, tamper: bool) -> Value {
+            use p256::ecdsa::signature::Signer;
+            let p = &options["publicKey"];
+            self.counter += 1;
+            let rp_id = p["rpId"].as_str().unwrap();
+            let mut auth_data = Sha256::digest(rp_id.as_bytes()).to_vec();
+            auth_data.push(0x05); // UP, UV
+            auth_data.extend(self.counter.to_be_bytes());
+            let client_data = self.client_data("webauthn.get", &p["challenge"]);
+            let mut signed = auth_data.clone();
+            signed.extend(Sha256::digest(&client_data));
+            let signature: p256::ecdsa::Signature = self.key.sign(&signed);
+            let (r, s) = signature.split_bytes();
+            let mut body = der_int(&r);
+            body.extend(der_int(&s));
+            let mut der = vec![0x30, body.len() as u8];
+            der.extend(body);
+            if tamper {
+                *auth_data.last_mut().unwrap() ^= 1;
+            }
+            let id = b64u(&self.cred_id);
+            json!({ "id": id, "rawId": id, "type": "public-key", "extensions": {},
+                "response": { "authenticatorData": b64u(&auth_data),
+                    "clientDataJSON": b64u(&client_data), "signature": b64u(&der),
+                    "userHandle": self.user_handle } })
+        }
+    }
+
+    fn registration(v: Value) -> RegisterPublicKeyCredential {
+        serde_json::from_value(v).unwrap()
+    }
+
+    fn assertion(v: Value) -> PublicKeyCredential {
+        serde_json::from_value(v).unwrap()
+    }
+
+    /// Code der Authenticator-App zum Zeitschritt `step`, für Tests über die API
+    pub(crate) fn totp_code(secret: &str, step: i64) -> String {
+        let auth = Auth::new(&UiConfig::default(), false).unwrap();
+        code_at(&auth, secret, step as u64 * TOTP_STEP)
     }
 }

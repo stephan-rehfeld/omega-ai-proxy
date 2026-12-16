@@ -248,4 +248,27 @@ mod tests {
         );
         assert!(purpose(Some(&"x".repeat(MAX_PURPOSE + 1))).is_err());
     }
+
+    #[test]
+    fn unchanged_permission_and_unknown_users() {
+        let db = Db::open(":memory:").unwrap();
+        let err = db
+            .set_uncensored_permission("admin", "niemand", true)
+            .unwrap_err();
+        assert!(err.to_string().contains("niemand"), "{err}");
+        db.create_user("system", "dozent", None, Role::Lecturer)
+            .unwrap();
+        let audited = |db: &Db| db.audit_log(100).unwrap().len();
+        let before = audited(&db);
+        // Ohne Erlaubnis bleibt das Entziehen ohne Wirkung und ohne Eintrag im Audit-Log
+        db.set_uncensored_permission("admin", "dozent", false)
+            .unwrap();
+        assert_eq!(audited(&db), before);
+        db.set_uncensored_permission("admin", "dozent", true)
+            .unwrap();
+        db.set_uncensored_permission("admin", "dozent", true)
+            .unwrap();
+        assert_eq!(audited(&db), before + 1, "nur die erste Erteilung");
+        assert_eq!(db.lecturers().unwrap(), [("dozent".to_string(), true)]);
+    }
 }

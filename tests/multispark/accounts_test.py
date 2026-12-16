@@ -6,9 +6,9 @@ import subprocess
 import sys
 
 sys.path.insert(0, os.path.dirname(os.path.abspath(__file__)))
-from common import KEY, P, ask, check, failures, http  # noqa: E402
+from common import BIN_DIR, KEY, P, ask, check, failures, http  # noqa: E402
 
-BIN = "../../target/debug/omega-proxy"
+BIN = f"{BIN_DIR}/omega-proxy"
 
 
 def cli(*args, user=None):

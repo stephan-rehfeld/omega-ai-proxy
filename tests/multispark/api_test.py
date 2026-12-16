@@ -13,9 +13,9 @@ import urllib.error
 import urllib.request
 
 sys.path.insert(0, os.path.dirname(os.path.abspath(__file__)))
-from common import KEY, P, ask, check, failures  # noqa: E402
+from common import BIN_DIR, KEY, P, ask, check, failures  # noqa: E402
 
-BIN = "../../target/debug/omega-proxy"
+BIN = f"{BIN_DIR}/omega-proxy"
 API = P + "/omega/api"
 
 
@@ -219,4 +219,41 @@ call("PATCH", "/users/anna", ADMIN, {"blocked": False})
 st, log = call("GET", "/audit?limit=200", ADMIN)
 check(any(e["action"] == "session.create" for e in log) and any(e["actor"] == "dozent" for e in log), "Audit-Log über die API")
 
+print("8) Aufräumen: Keys, Mitglieder, Kontingente, Gruppen, Aufzeichnung stoppen, Auskunft")
+st, k3 = call("POST", "/keys", ANNA, {"name": "umhaengen", "quota_id": qid})
+check(call("PUT", f"/keys/{k3['id']}/quota", ANNA, {"quota_id": None})[0] == 403, "ohne Kontingent nur ab Lecturer")
+check(call("PUT", f"/keys/{k3['id']}/quota", ANNA, {"quota_id": qid})[0] == 204, "Key einem Kontingent zuordnen")
+st, r = call("POST", "/recordings", ANNA, {"key_id": k3["id"], "count": 5})
+st, stopped = call("POST", "/recordings/stop", ANNA, {"key_id": k3["id"]})
+check(st == 200, f"Aufzeichnung gestoppt ({stopped})")
+check(call("POST", "/recordings/stop", ANNA, {"key_id": k3["id"]})[0] >= 400, "nichts mehr zu stoppen")
+check(call("GET", "/gdpr/anna", ADMIN)[0] == 200, "Vorschau der Auskunft für Administratoren")
+st, report = call("GET", "/gdpr/anna/report", ADMIN, raw=True)
+check(st == 200 and b"anna" in report, "Auskunft als Seite")
+check(call("GET", "/gdpr/anna", DOZENT)[0] == 403, "Auskunft nur für Administratoren")
+check(call("GET", "/gdpr/niemand/report", ADMIN)[0] == 404, "Auskunft über unbekannte Person: 404")
+st, report = call("GET", "/me/gdpr/report", ANNA, raw=True)
+check(st == 200 and b"anna" in report, "eigene Auskunft")
+check(call("DELETE", "/groups/ki-2026/members/anna", DOZENT2)[0] == 403, "fremde Gruppe: 403")
+check(call("DELETE", "/groups/ki-2026/members/anna", DOZENT)[0] == 204, "anna aus der Gruppe entfernt")
+check(call("DELETE", "/groups/ki-2026/members/anna", DOZENT)[0] == 404, "nicht (mehr) Mitglied: 404")
+check(call("DELETE", f"/quotas/{qid}", ANNA)[0] == 403, "anna entfernt kein Kontingent")
+st, err = call("DELETE", "/groups/ki-2026", DOZENT)
+check(st == 400 and "ki-2026" in json.dumps(err, ensure_ascii=False), f"Gruppe mit Kontingent bleibt ({err})")
+st, err = call("DELETE", f"/quotas/{qid}", DOZENT)
+check(st == 400, f"Kontingent mit Keys bleibt ({err})")
+for key in call("GET", "/keys", ANNA)[1]:
+    if key.get("quota_id") == qid:
+        call("DELETE", f"/keys/{key['id']}", ANNA)
+check(call("DELETE", f"/quotas/{qid}", DOZENT)[0] == 204, "ohne Keys: Kontingent entfernt")
+check(call("DELETE", f"/quotas/{qid}", DOZENT)[0] == 404, "schon entfernt: 404")
+check(call("DELETE", "/groups/ki-2026", DOZENT2)[0] == 403, "fremde Gruppe löschen: 403")
+check(call("DELETE", "/groups/ki-2026", DOZENT)[0] == 204, "Gruppe gelöscht")
+check(call("DELETE", "/groups/ki-2026", DOZENT)[0] == 404, "schon gelöscht: 404")
+st, months = call("GET", "/usage/months", ADMIN)
+check(st == 200 and months == [], "noch kein abgelaufener Monat")
+check(call("GET", "/usage/months/2001-01", ADMIN)[0] == 404, "Monat ohne Daten: 404")
+check(call("GET", "/usage/months/kein-monat", ADMIN)[0] == 404, "kein Monat: 404")
+
 print("ERGEBNIS:", "alles bestanden" if not failures else f"{len(failures)} Fehler: {failures}")
+sys.exit(1 if failures else 0)

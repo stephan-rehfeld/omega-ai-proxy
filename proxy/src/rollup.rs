@@ -332,4 +332,39 @@ mod tests {
             .unwrap();
         assert_eq!(dec.by_requests[0].requests, 1);
     }
+
+    #[test]
+    fn late_requests_join_the_waits_of_a_rolled_up_hour() {
+        let db = Db::open(":memory:").unwrap();
+        let (key, _) = db.create_key("admin", "k", false, None, None).unwrap();
+        let at = |d, h, m| Local.with_ymd_and_hms(2026, 11, d, h, m, 0).unwrap();
+        let record = |t: chrono::DateTime<Local>, wait| {
+            db.record_usage(&Usage {
+                key_id: key,
+                engine: "ollama",
+                model: Some("a".into()),
+                path: "/api/chat".into(),
+                status: 200,
+                duration_ms: 50,
+                wait_load_ms: Some(0),
+                wait_queue_ms: Some(wait),
+                ..Default::default()
+            })
+            .unwrap();
+            db.conn()
+                .execute(
+                    "UPDATE usage SET ts = ?1 WHERE id = last_insert_rowid()",
+                    [t.timestamp()],
+                )
+                .unwrap();
+        };
+        record(at(10, 23, 30), 100);
+        assert_eq!(db.roll_up_usage(at(11, 0, 5)).unwrap(), (1, 0));
+        // Eine Anfrage, die vor Mitternacht begann, wird erst danach gebucht
+        record(at(10, 23, 40), 300);
+        assert_eq!(db.roll_up_usage(at(11, 0, 10)).unwrap(), (1, 0));
+        let grid = db.hourly_detail_from(date(2026, 11, 10), 1).unwrap();
+        let w = grid[0].hours[23].wait.as_ref().unwrap();
+        assert_eq!((w.requests, w.min_ms, w.max_ms), (2, Some(100), Some(300)));
+    }
 }

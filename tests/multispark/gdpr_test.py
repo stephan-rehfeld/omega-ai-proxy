@@ -10,9 +10,9 @@ import sys
 import urllib.request
 
 sys.path.insert(0, os.path.dirname(os.path.abspath(__file__)))
-from common import P, ask, check, failures, http  # noqa: E402
+from common import BIN_DIR, P, ask, check, failures, http  # noqa: E402
 
-BIN = "../../target/debug/omega-proxy"
+BIN = f"{BIN_DIR}/omega-proxy"
 DB = "run/test.db"
 
 

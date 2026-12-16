@@ -492,4 +492,23 @@ mod tests {
         let mail = scope(Lang::DE, async { en.with(Lang::current) }).await;
         assert_eq!(mail, en);
     }
+
+    #[test]
+    fn missing_key_falls_back_to_the_key_itself() {
+        assert_eq!(Lang::EN.text("gibt.es.nicht"), "gibt.es.nicht");
+        assert_eq!(
+            Lang::DE.tr("gibt.es.nicht.{x}", &[("x", &1)]),
+            "gibt.es.nicht.1"
+        );
+    }
+
+    #[test]
+    fn ui_gets_the_plain_language_file_outside_university_mode() {
+        assert!(!university());
+        for lang in Lang::all() {
+            let texts: HashMap<String, String> = serde_json::from_str(lang.json()).unwrap();
+            assert_eq!(texts.get("_name").map(String::as_str), Some(lang.name()));
+            assert_eq!(texts.len(), CATALOGS[lang.0].len());
+        }
+    }
 }

@@ -1526,4 +1526,266 @@ mod tests {
             format!("Grüße an {OTHER}")
         );
     }
+
+    fn quota(
+        name: &str,
+        owner: Option<i64>,
+        group: Option<i64>,
+        user: Option<i64>,
+    ) -> crate::quota::Quota {
+        crate::quota::Quota {
+            id: 0,
+            name: name.into(),
+            time: Default::default(),
+            models: None,
+            tokens: Default::default(),
+            requests: Default::default(),
+            note: String::new(),
+            owner_id: owner,
+            group_id: group,
+            user_id: user,
+            shared: false,
+            uncensored: false,
+            purpose: None,
+        }
+    }
+
+    fn entry(
+        kind: crate::schedule::Kind,
+        note: &str,
+        created_by: Option<i64>,
+    ) -> crate::schedule::Entry {
+        crate::schedule::Entry {
+            id: 0,
+            kind,
+            time: Default::default(),
+            note: note.into(),
+            created_by,
+        }
+    }
+
+    fn pin(model: &str) -> crate::schedule::Kind {
+        crate::schedule::Kind::Pin {
+            node: "spark1".into(),
+            engine: "ollama".into(),
+            model: model.into(),
+        }
+    }
+
+    fn exclusive(keys: Vec<i64>, users: Vec<i64>) -> crate::schedule::Kind {
+        crate::schedule::Kind::Exclusive {
+            keys,
+            users,
+            groups: Vec::new(),
+        }
+    }
+
+    #[test]
+    fn report_names_quotas_schedule_and_pool_by_relation() {
+        let db = Db::open(":memory:").unwrap();
+        let _ = db.expire_usage.set(true);
+        let anna = db.create_user("system", "anna", None, Role::Admin).unwrap();
+        let bert = db.create_user("system", "bert", None, Role::User).unwrap();
+        db.create_user("system", "chef", None, Role::Admin).unwrap();
+        // Super-Key aus der Zeit als Administratorin; er bleibt widerrufen in der Auskunft
+        let (key, _) = db
+            .create_key("anna", "alt", true, None, Some(anna))
+            .unwrap();
+        db.set_role("chef", "anna", Role::Lecturer).unwrap();
+        let group = db.create_group("anna", "Praktikum", Some(anna)).unwrap();
+        for (name, owner, group, user) in [
+            ("direkt", None, None, Some(anna)),
+            ("gruppe", Some(anna), Some(group), None),
+            ("selbst", Some(anna), None, Some(anna)),
+            ("fremd", Some(anna), None, Some(bert)),
+            ("offen", Some(anna), None, None),
+            ("nicht-ihres", None, None, Some(bert)),
+        ] {
+            db.create_quota("system", &quota(name, owner, group, user))
+                .unwrap();
+        }
+        db.add_schedule(
+            "anna",
+            &entry(pin("qwen3:0.6b"), "meine Vorlesung", Some(anna)),
+        )
+        .unwrap();
+        db.add_schedule(
+            "anna",
+            &entry(exclusive(vec![], vec![anna]), "Prüfung", Some(anna)),
+        )
+        .unwrap();
+        db.add_schedule(
+            "chef",
+            &entry(exclusive(vec![key], vec![bert]), "fremd", None),
+        )
+        .unwrap();
+        db.add_schedule("chef", &entry(pin("llama3"), "nicht ihres", None))
+            .unwrap();
+        db.pool_out("anna", "gpu7", "Lüfter defekt").unwrap();
+        db.pool_out("chef", "gpu8", "Wartung").unwrap();
+        db.record_usage(&crate::db::Usage {
+            key_id: key,
+            user_id: Some(anna),
+            engine: "ollama",
+            path: "/api/chat".into(),
+            status: 499,
+            aborted: true,
+            ..Default::default()
+        })
+        .unwrap();
+        let user = db.user_by_name("anna").unwrap().unwrap();
+        db.set_theme(&user, true).unwrap();
+        let r = report(&db, &user).unwrap();
+
+        let lines = |l: &[QuotaLine]| -> Vec<(String, String)> {
+            l.iter()
+                .map(|q| (q.name.clone(), q.relation.clone()))
+                .collect()
+        };
+        let direct = crate::tr!("gdpr.r.rel_direct");
+        assert_eq!(
+            lines(&r.quotas_assigned),
+            [("direkt".into(), direct.clone()), ("selbst".into(), direct)]
+        );
+        assert_eq!(
+            lines(&r.quotas_owned),
+            [
+                (
+                    "gruppe".into(),
+                    crate::tr!("gdpr.r.rel_to_group", group = "Praktikum")
+                ),
+                ("selbst".into(), crate::tr!("gdpr.r.rel_to_self")),
+                ("fremd".into(), crate::tr!("gdpr.r.rel_to", name = other())),
+                ("offen".into(), crate::tr!("gdpr.r.rel_unassigned")),
+            ]
+        );
+        let sched: Vec<(String, Option<String>)> = r
+            .schedule
+            .iter()
+            .map(|s| (s.relation.clone(), s.note.clone()))
+            .collect();
+        assert_eq!(
+            sched,
+            [
+                (
+                    crate::tr!("gdpr.r.sched_own"),
+                    Some("meine Vorlesung".into())
+                ),
+                (crate::tr!("gdpr.r.sched_own_named"), Some("Prüfung".into())),
+                (crate::tr!("gdpr.r.sched_named"), None),
+            ]
+        );
+        // Beim eigenen Pin steht, was festgehalten wird; beim fremden Eintrag nichts davon
+        assert!(
+            r.schedule[0].describe.contains("qwen3:0.6b"),
+            "{}",
+            r.schedule[0].describe
+        );
+        assert!(!r.schedule[2].describe.contains("bert"));
+        assert_eq!(r.pool.len(), 1);
+        assert_eq!(
+            (r.pool[0].node.as_str(), r.pool[0].reason.as_str()),
+            ("gpu7", "Lüfter defekt")
+        );
+        assert_eq!(
+            r.usage_retention_months,
+            Some(crate::db::USAGE_RETENTION_MONTHS)
+        );
+        assert_eq!(r.theme, "light");
+
+        let html = render_html(&r);
+        for text in [
+            esc(&crate::tr!(
+                "gdpr.r.retention_months",
+                months = crate::db::USAGE_RETENTION_MONTHS
+            )),
+            esc(&crate::tr!("account.theme_light")),
+            esc(&crate::tr!("key.super")),
+            esc(&crate::tr!("gdpr.r.yes")),
+            esc(&crate::tr!("gdpr.r.pool")),
+            "gpu7".into(),
+            "Lüfter defekt".into(),
+            "Praktikum".into(),
+            "offen".into(),
+        ] {
+            assert!(html.contains(&text), "fehlt: {text}");
+        }
+        assert!(
+            !html.contains("gpu8"),
+            "fremde Rechner gehören nicht hinein"
+        );
+    }
+
+    #[test]
+    fn report_shows_blocked_and_disabled_accounts() {
+        let db = Db::open(":memory:").unwrap();
+        db.create_user("system", "anna", None, Role::User).unwrap();
+        let state = |db: &Db| {
+            let user = db.user_by_name("anna").unwrap().unwrap();
+            render_html(&report(db, &user).unwrap())
+        };
+        let active = state(&db);
+        assert!(active.contains(&esc(&crate::tr!("key.active"))));
+        // Ohne Pool-Einträge fehlt der Abschnitt
+        assert!(!active.contains(&esc(&crate::tr!("gdpr.r.pool"))));
+        db.set_active("system", "anna", false).unwrap();
+        assert!(state(&db).contains(&esc(&crate::tr!("member.disabled"))));
+        db.set_blocked("system", "anna", true).unwrap();
+        assert!(state(&db).contains(&esc(&crate::tr!("member.locked"))));
+    }
+
+    #[test]
+    fn administrators_are_not_deleted() {
+        let db = Db::open(":memory:").unwrap();
+        db.create_user("system", "chefin", None, Role::Admin)
+            .unwrap();
+        let chefin = db.user_by_name("chefin").unwrap().unwrap();
+        assert!(delete(&db, &chefin, None).is_err());
+        assert!(db.user_by_name("chefin").unwrap().is_some());
+    }
+
+    #[test]
+    fn deletion_removes_keys_from_legacy_exclusive_entries() {
+        let db = Db::open(":memory:").unwrap();
+        let anna = db.create_user("system", "anna", None, Role::User).unwrap();
+        let (key, _) = db.create_key("anna", "k", false, None, Some(anna)).unwrap();
+        // Ältere Einträge nennen nur Keys, als Liste
+        for subjects in [
+            format!("[{key}, 99]"),
+            format!("[{key}]"),
+            "[98]".to_string(),
+        ] {
+            db.conn()
+                .execute(
+                    "INSERT INTO schedule (kind, subjects, note, created_at) VALUES ('exklusiv', ?1, '', 0)",
+                    params![subjects],
+                )
+                .unwrap();
+        }
+        let user = db.user_by_name("anna").unwrap().unwrap();
+        let d = delete(&db, &user, None).unwrap();
+        assert_eq!(d.schedule_changed, 2);
+        // Der Eintrag nur für ihren Key fällt weg, der andere behält Key 99; der ohne ihren Key
+        // bleibt unverändert
+        let left = db.list_schedule().unwrap();
+        assert_eq!(left.len(), 2);
+        let raw: String = db
+            .conn()
+            .query_row("SELECT subjects FROM schedule WHERE id = 3", [], |r| {
+                r.get(0)
+            })
+            .unwrap();
+        assert_eq!(raw, "[98]");
+        match &left[0].kind {
+            crate::schedule::Kind::Exclusive {
+                keys,
+                users,
+                groups,
+            } => {
+                assert_eq!(keys, &[99]);
+                assert!(users.is_empty() && groups.is_empty());
+            }
+            other => panic!("{other:?}"),
+        }
+    }
 }

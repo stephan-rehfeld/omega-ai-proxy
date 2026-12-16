@@ -3,15 +3,17 @@ Modellliste, Auswahl der Engine mit und ohne Präfix, Streaming mit Token-Zählu
 Format der OpenAI-API und Kontingente mit Modellbeschränkung."""
 
 import json
+import urllib.error
+import urllib.request
 import os
 import sqlite3
 import subprocess
 import sys
 
 sys.path.insert(0, os.path.dirname(os.path.abspath(__file__)))
-from common import KEY, P, check, failures, http  # noqa: E402
+from common import BIN_DIR, KEY, P, check, failures, http  # noqa: E402
 
-BIN = "../../target/debug/omega-proxy"
+BIN = f"{BIN_DIR}/omega-proxy"
 API = f"{P}/openai-api/v1"
 AUTH = {"Authorization": f"Bearer {KEY}"}
 
@@ -112,6 +114,20 @@ check(st == 404 and openai_error(b), f"Endpunkt, den nicht alle Engines haben: {
 st, b = http(f"{P}/openai-api/api/pull", {"model": "x"}, AUTH)
 check(st == 404 and openai_error(b), f"Verwaltung der Engines nicht erreichbar: {st}")
 
+st, b = http(f"{API}/models/gibt-es-nicht", headers=AUTH)
+check(st == 404 and openai_error(b), "einzelnes unbekanntes Modell: 404")
+st, b = http(f"{API}/models/ollama/gibt-es-nicht:1b", headers=AUTH)
+check(st == 404 and openai_error(b), "einzelnes unbekanntes Modell mit Präfix: 404")
+req = urllib.request.Request(f"{API}/chat/completions", data=b"kein json", headers={**AUTH, "Content-Type": "application/json"})
+try:
+    urllib.request.urlopen(req, timeout=30)
+    st = 200
+except urllib.error.HTTPError as e:
+    st, b = e.code, e.read()
+check(st == 400 and openai_error(b), "Body ohne JSON: 400")
+st, b = http(f"{API}/chat/completions", [1, 2], AUTH)
+check(st == 400 and openai_error(b), "JSON, aber kein Objekt: 400")
+
 print("6) Kontingent mit Modellbeschränkung")
 out = cli("quota", "create", "openai-test", "--requests-hour", "50", "--models", "vllm/qwen2.5-0.5b")
 qid = out[-1].split()[1].rstrip(":")
@@ -123,6 +139,10 @@ st, b = chat("vllm/qwen2.5-0.5b", key=k)
 check(st == 200, f"freigegebenes Modell: {st}")
 st, b = chat("ollama/smollm2:135m", key=k)
 check(st == 403 and openai_error(b), f"anderes Modell: {st} {openai_error(b)}")
+st, b = http(f"{API}/models/ollama/smollm2:135m", headers={"Authorization": f"Bearer {k}"})
+check(st == 404, "einzeln: nicht freigegebenes Modell gibt es für diesen Key nicht")
+st, b = http(f"{API}/models/qwen2.5-0.5b", headers={"Authorization": f"Bearer {k}"})
+check(st == 200 and json.loads(b)["id"] == "vllm/qwen2.5-0.5b", "einzeln: freigegebenes Modell ohne Präfix")
 
 print()
 print("ERGEBNIS:", "alles bestanden" if not failures else f"{len(failures)} Fehler: {failures}")
