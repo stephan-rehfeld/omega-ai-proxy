@@ -852,7 +852,7 @@ curl -H "Authorization: Bearer omega-session-…" http://server:8000/omega/api/m
 
 | Endpunkt | Zweck |
 |---|---|
-| `GET /public/dashboard` | öffentliches Dashboard der letzten 24 Stunden, ohne Anmeldung |
+| `GET /public/dashboard` | öffentliches Dashboard der letzten 24 Stunden und die geladenen Modelle mit ihrer Nutzung (`nodes`), ohne Anmeldung |
 | `GET /public/schedule` | Zeitplan zum Lesen, ohne Anmeldung |
 | `GET /public/usage?days=30` | Anfragen und Token aller Nutzer je Tag, ohne Anmeldung (öffentliche Ansicht „Nutzung") |
 | `GET /me` | persönliches Dashboard (je nach Rolle mit Verwaltung und System), dazu `language`, `language_setting`, `install_language` und `languages` |
@@ -891,7 +891,12 @@ oder `POST /schedule {"kind": "pin", "model": "vllm/qwen2.5-0.5b", "until": "+2h
 - **Öffentlich:** Drei Ansichten, die man oben mit Knöpfen umschaltet: **Auslastung** (`#/public`),
   **Nutzung** (`#/public/nutzung`) und **Zeitplan** (`#/public/kalender`). Bei der Auslastung nimmt der Proxy alle
   `dashboard.sample_secs` (60 s) je Rechner belegten Speicher, geladene Modelle, laufende und
-  wartende Anfragen auf und zählt systemweit Anfragen und Token je Stunde. Die Nutzung zeigt
+  wartende Anfragen auf und zählt systemweit Anfragen und Token je Stunde. Darunter stehen je
+  Rechner die gerade geladenen Modelle mit Namen, wie auf der Statusseite, und je Modell eine
+  Ampel: rot, solange Anfragen laufen, warten oder das Modell lädt; gelb, wenn die letzte Anfrage
+  weniger als 5 Minuten zurückliegt; grün danach. Wer nur etwas ausprobieren will, sieht so, welches
+  Modell ohne Ladezeit antwortet und ob ein anderes Modell jemandem sein gerade genutztes verdrängen
+  könnte. Uncensored Modelle erscheinen ohne Namen. Die Nutzung zeigt
   dieselben Systemzähler als Balken je Tag über die letzten 30 Tage, dieselben Diagramme wie die
   Admin-Seite Nutzung. Der Zeitplan ist
   derselbe Kalender wie in der Verwaltung, nur zum Lesen. Personenbezogene Daten enthält das

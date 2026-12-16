@@ -843,7 +843,7 @@ curl -H "Authorization: Bearer omega-session-…" http://server:8000/omega/api/m
 
 | Endpoint | Purpose |
 |---|---|
-| `GET /public/dashboard` | public dashboard of the last 24 hours, without sign-in |
+| `GET /public/dashboard` | public dashboard of the last 24 hours and the loaded models with their use (`nodes`), without sign-in |
 | `GET /public/schedule` | read-only schedule, without sign-in |
 | `GET /public/usage?days=30` | requests and tokens of all users per day, without sign-in (public "Usage" view) |
 | `GET /me` | personal dashboard (depending on the role with management and system), plus `language`, `language_setting`, `install_language` and `languages` |
@@ -882,7 +882,12 @@ or `POST /schedule {"kind": "pin", "model": "vllm/qwen2.5-0.5b", "until": "+2h"}
 - **Public:** three views, switched with buttons at the top: **Utilisation** (`#/public`),
   **Usage** (`#/public/nutzung`) and **Schedule** (`#/public/kalender`). For utilisation the
   proxy records memory in use, loaded models, running and waiting requests per machine every
-  `dashboard.sample_secs` (60 s) and counts requests and tokens per hour system-wide. Usage shows
+  `dashboard.sample_secs` (60 s) and counts requests and tokens per hour system-wide. Below, each
+  machine lists its currently loaded models by name, as on the status page, with a traffic light
+  per model: red while requests run, wait or the model loads; yellow if the last request was less
+  than 5 minutes ago; green after that. Someone who just wants to try something sees which model
+  answers without loading time and whether another model could displace one someone is using.
+  Uncensored models appear without a name. Usage shows
   the same system counters as bars per day over the last 30 days, the same charts as the admin
   usage page. The schedule is the same calendar as in the management area, read-only. The public
   dashboard contains no personal data: for exclusive use, neither names nor the note appear in

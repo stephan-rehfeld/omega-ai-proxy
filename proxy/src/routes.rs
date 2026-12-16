@@ -2394,6 +2394,15 @@ mod tests {
             )
             .await;
         assert_eq!(status, StatusCode::OK, "{v}");
+        // Das öffentliche Dashboard zeigt das geladene uncensored Modell nur ohne Namen
+        let (_, _, v) = p
+            .call("GET", "/omega/api/public/dashboard", None, None)
+            .await;
+        let models = v["nodes"][0]["models"].as_array().unwrap();
+        assert_eq!(models.len(), 1, "{v}");
+        assert_eq!(models[0]["model"], Value::Null);
+        assert_eq!(models[0]["usage"], "recent");
+        assert!(!v.to_string().contains("smollm2"));
         // Super-Keys sehen beides
         let sup = p.key("admin", true);
         let (_, _, v) = p.call("GET", "/ollama/api/tags", Some(&sup), None).await;

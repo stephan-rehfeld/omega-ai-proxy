@@ -3,6 +3,24 @@
 Every release has a section `## X.Y.Z`; `tools/release.sh` and the release workflow take the
 release notes from it. English first, German below.
 
+## 1.3.4
+
+### English
+
+- Public dashboard: the utilisation view now lists the loaded models per machine by name, as on
+  the status page, each with a traffic light: red while in use or loading, yellow if used in the
+  last 5 minutes, green otherwise. If you just want to try something, pick a loaded model instead
+  of making the proxy load another one and possibly displace a model someone is using. Uncensored
+  models appear without a name.
+
+### Deutsch
+
+- Öffentliches Dashboard: Die Auslastung zeigt je Rechner die geladenen Modelle mit Namen, wie
+  auf der Statusseite, jeweils mit einer Ampel: rot, solange es genutzt oder geladen wird, gelb,
+  wenn es in den letzten 5 Minuten genutzt wurde, sonst grün. Wer nur etwas ausprobieren will,
+  nimmt ein geladenes Modell, statt den Proxy ein anderes laden zu lassen, das womöglich ein
+  gerade genutztes verdrängt. Uncensored Modelle erscheinen ohne Namen.
+
 ## 1.3.2
 
 ### English

@@ -2155,6 +2155,53 @@ impl Scheduler {
             .collect()
     }
 
+    /// Die geladenen Modelle je Rechner für das öffentliche Dashboard, mit ihrer Nutzung (siehe
+    /// [`usage_state`]). Ohne Personen, Pins und Ereignisse; die Namen der Modelle in `hidden`
+    /// (uncensored, als engine/modell) fehlen, ihr Speicher und ihre Nutzung bleiben sichtbar.
+    pub fn live_models(&self, hidden: &[String]) -> Value {
+        let inner = self.lock();
+        let nodes: Vec<Value> = self
+            .nodes
+            .iter()
+            .enumerate()
+            .map(|(i, n)| {
+                let mut models: Vec<(u64, Value)> = inner
+                    .slots
+                    .iter()
+                    .filter(|(k, _)| k.node == i)
+                    .map(|(k, s)| {
+                        let waiting = inner.waiting.get(k).copied().unwrap_or(0);
+                        let idle_secs = s.last_used.elapsed().as_secs();
+                        let name = format!("{}/{}", k.engine.as_str(), k.model);
+                        let model = (!hidden.contains(&name)).then(|| k.model.clone());
+                        let usage = usage_state(s.state, s.in_flight, waiting, idle_secs);
+                        (
+                            s.mb,
+                            json!({
+                                "engine": k.engine.as_str(),
+                                "model": model,
+                                "mb": s.mb,
+                                "usage": usage,
+                                "idle_secs": idle_secs,
+                                "in_flight": s.in_flight,
+                                "waiting": waiting,
+                            }),
+                        )
+                    })
+                    .collect();
+                models.sort_by_key(|(mb, _)| std::cmp::Reverse(*mb));
+                json!({
+                    "name": n.name,
+                    "budget_mb": inner.budget_mb[i],
+                    "used_mb": models.iter().map(|(mb, _)| mb).sum::<u64>(),
+                    "in_pool": !inner.out_of_pool.contains_key(&i),
+                    "models": models.into_iter().map(|(_, m)| m).collect::<Vec<_>>(),
+                })
+            })
+            .collect();
+        Value::Array(nodes)
+    }
+
     /// Zustand für die Statusseite
     pub fn snapshot(&self) -> Value {
         let inner = self.lock();
@@ -2246,6 +2293,24 @@ pub struct Waited {
     /// Kein Platz: belegte Modelle mussten erst fertig werden oder ihre Mindestverweildauer
     /// abwarten, oder der Speicher des Rechners war noch unbekannt
     pub queued: Duration,
+}
+
+/// So lange nach der letzten Anfrage zeigt das öffentliche Dashboard ein Modell als kürzlich
+/// genutzt. Wer im Chat liest und die nächste Frage tippt, braucht oft mehrere Minuten; so lange
+/// soll niemand sein Modell für frei halten. Länger als die Mindestverweildauer (120 s).
+pub const RECENT_SECS: u64 = 300;
+
+/// Die Nutzung eines geladenen Modells für das öffentliche Dashboard:
+/// `busy` mit laufenden oder wartenden Anfragen, `loading` und `unloading` beim Laden und
+/// Entladen, `recent` innerhalb von [`RECENT_SECS`] nach der letzten Anfrage, sonst `idle`.
+fn usage_state(state: SlotState, in_flight: u32, waiting: u32, idle_secs: u64) -> &'static str {
+    match state {
+        SlotState::Loading => "loading",
+        SlotState::Unloading => "unloading",
+        SlotState::Loaded if in_flight > 0 || waiting > 0 => "busy",
+        SlotState::Loaded if idle_secs < RECENT_SECS => "recent",
+        SlotState::Loaded => "idle",
+    }
 }
 
 /// Hält ein Modell geladen, solange eine Anfrage läuft.
@@ -2413,6 +2478,17 @@ fn rescale_mb(measured: u64, old_reported: u64, new_reported: u64) -> u64 {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn usage_for_the_public_dashboard() {
+        use SlotState::*;
+        assert_eq!(usage_state(Loaded, 1, 0, 0), "busy");
+        assert_eq!(usage_state(Loaded, 0, 2, 900), "busy", "Wartende zählen");
+        assert_eq!(usage_state(Loaded, 0, 0, RECENT_SECS - 1), "recent");
+        assert_eq!(usage_state(Loaded, 0, 0, RECENT_SECS), "idle");
+        assert_eq!(usage_state(Loading, 0, 1, 0), "loading");
+        assert_eq!(usage_state(Unloading, 0, 0, 900), "unloading");
+    }
 
     fn vllm(mb: u64, cards: &[u32]) -> Victim {
         Victim {

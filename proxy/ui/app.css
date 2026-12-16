@@ -34,6 +34,9 @@
   --good-bg: #17241a;
   --bad: #f0a098;
   --bad-bg: #2e1a18;
+  /* Gelb der Ampel im öffentlichen Dashboard */
+  --warn: #f2cf63;
+  --warn-bg: #2b2513;
   --ollama: #5fb4ff;
   --llama: #b48cf0;
   --vllm: #ffd166;
@@ -140,6 +143,7 @@ h1, h2, h3, figure { margin: 0; }
 .chip.vllm { background: rgba(255,209,102,.14); color: #ffd98a; }
 .chip.good { background: var(--good-bg); color: var(--good); }
 .chip.bad { background: var(--bad-bg); color: var(--bad); }
+.chip.warn { background: var(--warn-bg); color: var(--warn); }
 .chip.accent { background: var(--accent-bg); color: var(--accent-text); }
 /* Uncensored: dunkelrot, überall gleich */
 .chip.uncensored { background: #5c0d14; color: #ffd4d4; border: 1px solid #8f1d27; text-transform: lowercase; letter-spacing: .02em; }
@@ -148,6 +152,7 @@ h1, h2, h3, figure { margin: 0; }
 .dot.good { background: var(--good); }
 .dot.accent { background: var(--accent); }
 .dot.bad { background: var(--bad); }
+.dot.warn { background: var(--warn); }
 .status { display: inline-flex; align-items: center; gap: 6px; }
 .empty { color: var(--muted); padding: 8px 0; }
 
@@ -199,6 +204,7 @@ legend { padding: 0 6px; font-size: 13px; color: var(--text-3); }
 .membar .llamacpp { background: var(--llama); color: #1c1029; }
 .membar .vllm { background: var(--vllm); color: #2a1f05; }
 .membar .loading { opacity: .55; }
+.membar .hidden { background: var(--series-other); color: var(--text); }
 .gpubar { display: flex; gap: 4px; }
 .gpubar .gpu { position: relative; flex-basis: 0; min-width: 0; height: 26px; border-radius: 6px; overflow: hidden; background: var(--sunken); border: 1px solid var(--line); }
 .gpubar .fill { position: absolute; top: 0; bottom: 0; left: 0; background: var(--accent-bg); }
@@ -436,6 +442,8 @@ button.chip { border: 0; cursor: pointer; font: inherit; }
   --good-bg: #e6f2e4;
   --bad: #b3261e;
   --bad-bg: #fbe9e6;
+  --warn: #6e5200;
+  --warn-bg: #fbf1cf;
   /* Auf Weiß braucht die vierte Reihe mehr Kontrast, „Andere“ tritt zurück */
   --series-4: #b37700;
   --series-other: #a3a7ae;

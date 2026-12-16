@@ -1865,7 +1865,7 @@ dependencies = [
 
 [[package]]
 name = "omega-agent"
-version = "1.3.2"
+version = "1.3.4"
 dependencies = [
  "anyhow",
  "axum",
@@ -1882,7 +1882,7 @@ dependencies = [
 
 [[package]]
 name = "omega-proxy"
-version = "1.3.2"
+version = "1.3.4"
 dependencies = [
  "anyhow",
  "argon2",

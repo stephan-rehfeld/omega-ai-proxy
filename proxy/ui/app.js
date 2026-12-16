@@ -1058,10 +1058,51 @@ async function publicBoard(view, switchTo) {
       h('figcaption', { class: 'card-head' }, h('b', {}, t('public.last_24h')), h('span', { class: 'muted' }, t('public.requests_per_hour'))),
       bars(hourly.map((x) => x.requests), t('public.requests_per_hour_24h'),
         hourly.length ? [hourly[0].hour.slice(11, 16), hourly[Math.floor(hourly.length / 2)].hour.slice(11, 16), t('common.now')] : [])),
-    h('div', { class: 'row' }, nodes.map((s) => h('div', { class: 'card grow' },
-      h('div', { class: 'card-head' }, h('h2', { class: 'mono' }, s.node), h('span', { class: 'mono muted' }, mb(s.used_mb) + ' / ' + mb(s.budget_mb))),
-      meter(t('public.memory'), s.used_mb, s.budget_mb, mb),
-      h('span', { class: 'muted' }, [tn('public.node_loaded', s.loaded), tn('public.node_running', s.in_flight), tn('public.node_waiting', s.waiting)].join(' · '))))));
+    pub && pub.nodes ? [
+      h('div', { class: 'row top' }, pub.nodes.map(publicNodeCard)),
+      h('div', { class: 'legend' },
+        h('span', {}, h('span', { class: 'dot bad' }), t('public.legend_busy')),
+        h('span', {}, h('span', { class: 'dot warn' }), t('public.legend_recent')),
+        h('span', {}, h('span', { class: 'dot good' }), t('public.legend_idle'))),
+      h('p', { class: 'hint' }, t('public.models_hint'))]
+      : h('div', { class: 'row' }, nodes.map((s) => h('div', { class: 'card grow' },
+        h('div', { class: 'card-head' }, h('h2', { class: 'mono' }, s.node), h('span', { class: 'mono muted' }, mb(s.used_mb) + ' / ' + mb(s.budget_mb))),
+        meter(t('public.memory'), s.used_mb, s.budget_mb, mb),
+        h('span', { class: 'muted' }, [tn('public.node_loaded', s.loaded), tn('public.node_running', s.in_flight), tn('public.node_waiting', s.waiting)].join(' · '))))));
+}
+
+/** Ein Rechner im öffentlichen Dashboard: die geladenen Modelle mit Namen wie auf der
+ *  Statusseite und je Modell eine Ampel, ob es gerade jemand nutzt. Uncensored Modelle kommen
+ *  ohne Namen. */
+function publicNodeCard(n) {
+  const sum = (field) => n.models.reduce((a, m) => a + m[field], 0);
+  const budget = n.budget_mb || 0;
+  const name = (m) => m.model == null ? t('public.hidden_model') : m.model;
+  const minutes = (secs) => Math.max(1, Math.round(secs / 60));
+  const usage = (m) => {
+    switch (m.usage) {
+      case 'busy': return h('span', { class: 'chip bad' }, t('public.busy'));
+      case 'loading': return h('span', { class: 'chip bad' }, t('status.loading'));
+      case 'unloading': return h('span', { class: 'chip' }, t('status.unloading'));
+      case 'recent': return h('span', { class: 'chip warn' }, m.idle_secs < 60 ? t('public.recent_now') : t('public.recent', { min: minutes(m.idle_secs) }));
+      default: return h('span', { class: 'chip good' }, t('public.idle', { min: minutes(m.idle_secs) }));
+    }
+  };
+  return h('section', { class: 'card grow' },
+    h('div', { class: 'card-head' },
+      h('div', { class: 'actions' }, h('h2', { class: 'mono' }, n.name),
+        n.in_pool ? null : h('span', { class: 'chip bad' }, t('pool.not_in_pool'))),
+      h('span', { class: 'mono muted' }, mb(n.used_mb) + ' / ' + mb(n.budget_mb))),
+    h('div', { class: 'membar', role: 'img', 'aria-label': t('status.membar', { name: n.name }) + ' ' + n.models.map((m) => name(m) + ' ' + mb(m.mb)).join(', ') },
+      n.models.map((m) => h('div', { class: (m.model == null ? 'hidden' : m.engine) + (m.usage === 'loading' || m.usage === 'unloading' ? ' loading' : ''), style: { width: (budget ? m.mb / budget * 100 : 0) + '%' }, title: name(m) + ' · ' + mb(m.mb) }, name(m)))),
+    n.models.length ? h('div', { class: 'table-wrap' }, h('table', {},
+      h('thead', {}, h('tr', {}, h('th', {}, t('col.model')), h('th', { class: 'num' }, t('public.memory')), h('th', {}, t('col.status')))),
+      h('tbody', {}, n.models.map((m) => h('tr', {},
+        h('td', {}, h('div', { class: 'mono' + (m.model == null ? ' muted' : '') }, name(m)), h('span', { class: 'hint' }, ENGINE[m.engine] || m.engine)),
+        h('td', { class: 'num' }, mb(m.mb)),
+        h('td', {}, usage(m)))))))
+      : h('p', { class: 'empty' }, t('status.none_loaded')),
+    h('span', { class: 'muted' }, [tn('public.node_running', sum('in_flight')), tn('public.node_waiting', sum('waiting'))].join(' · ')));
 }
 
 /** Der Zeitplan zum Lesen: derselbe Kalender wie in der Verwaltung, aber ohne Anlegen, ohne

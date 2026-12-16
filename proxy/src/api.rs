@@ -1354,9 +1354,13 @@ async fn logout(
         .into_response())
 }
 
-/// Die letzten 24 Stunden; einen längeren Zeitraum zeigt das öffentliche Dashboard nicht
+/// Die letzten 24 Stunden; einen längeren Zeitraum zeigt das öffentliche Dashboard nicht.
+/// Dazu die gerade geladenen Modelle und ob sie genutzt werden, damit man zum Ausprobieren ein
+/// geladenes Modell nimmt, statt ein anderes zu verdrängen; uncensored Modelle ohne Namen.
 async fn public_dashboard(State(st): State<AppState>) -> ApiResult {
-    ok(st.db.public_dashboard()?)
+    let mut v = serde_json::to_value(st.db.public_dashboard()?).map_err(anyhow::Error::from)?;
+    v["nodes"] = st.sched.live_models(&st.db.uncensored_models()?);
+    ok(v)
 }
 
 async fn public_schedule(State(st): State<AppState>) -> ApiResult {

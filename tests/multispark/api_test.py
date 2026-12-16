@@ -163,6 +163,10 @@ nodes = sorted({s["node"] for s in pub["samples"]})
 requests_now = pub["hourly"][-1]["requests"]
 print(f"      {len(pub['samples'])} Proben von {nodes}; diese Stunde {requests_now} Anfragen, {pub['hourly'][-1]['tokens']} Token")
 check(nodes == ["spark1", "spark2", "spark3"] and any(s["loaded"] > 0 for s in pub["samples"]), "Proben aller Sparks")
+live = {n["name"]: n["models"] for n in pub["nodes"]}
+check(sorted(live) == nodes and any(live.values())
+      and all(m["usage"] in ("busy", "recent", "idle", "loading", "unloading") for ms in live.values() for m in ms),
+      "geladene Modelle je Spark mit Ampel")
 check(requests_now >= 3 and "anna" not in json.dumps(pub), "Anfragen je Stunde, ohne Personenbezug")
 st, e = call("POST", "/schedule", ADMIN, {"kind": "exclusive", "groups": ["ki-2026"], "users": ["anna"],
                                           "note": "Sprechstunde mit anna", "until": "+600s"})
